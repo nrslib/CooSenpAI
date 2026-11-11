@@ -1,6 +1,5 @@
 use crate::commands::{
     authorize_window, validate_id_for_locale, CommandOrigin, IpcResult, TauriIpcResult,
-    MAX_CHAT_BYTES,
 };
 use crate::state::DesktopState;
 use crate::ui_commands::UserCommand;
@@ -106,9 +105,6 @@ pub async fn capture_popup_edit(
     payload: CaptureEditPayload,
 ) -> TauriIpcResult<()> {
     authorize_window(&window, CommandOrigin::CapturePopup)?;
-    if payload.message.len() > MAX_CHAT_BYTES {
-        return Err("入力文が長すぎます".to_owned());
-    }
     state.ui.input(
         UiView::CapturePopup,
         UiEvent::CaptureCompleted(Box::new(crate::capture::CaptureEvent::PopupEdit {

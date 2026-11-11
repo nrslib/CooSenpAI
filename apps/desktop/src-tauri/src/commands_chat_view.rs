@@ -1,4 +1,4 @@
-use crate::commands::{authorize_window, CommandOrigin, IpcResult, TauriIpcResult, MAX_CHAT_BYTES};
+use crate::commands::{authorize_window, CommandOrigin, IpcResult, TauriIpcResult};
 use crate::composer_presenter::{ComposerEvent, ComposerInput};
 use crate::conversation_presenter::{ConversationEvent, ConversationInput};
 use crate::state::DesktopState;
@@ -13,16 +13,6 @@ pub async fn composer_input(
     payload: ComposerInput,
 ) -> TauriIpcResult<()> {
     authorize_window(&window, CommandOrigin::Main)?;
-    let text = match &payload {
-        ComposerInput::Edit { text, .. }
-        | ComposerInput::Submit { text, .. }
-        | ComposerInput::Composition { text, .. }
-        | ComposerInput::Key { text, .. } => Some(text),
-        _ => None,
-    };
-    if text.is_some_and(|text| text.len() > MAX_CHAT_BYTES) {
-        return Err("入力文が長すぎます".into());
-    }
     state.ui.input(
         UiView::Chat,
         UiEvent::Composer(ComposerEvent::Input(payload)),

@@ -80,7 +80,7 @@ export function CapturePopupView(): ReactElement {
       {snapshot?.accessibilityPermissionRequired === true ? <div className="capture-accessibility-notice" role="status"><span>{t(locale, "capture.accessibilityRequired")}</span><button type="button" className="secondary" disabled={sending} onClick={() => { void capturePopupApi.openAccessibilitySettings(); }}>{t(locale, "common.openSettings")}</button></div> : null}
       {snapshot === undefined || snapshot.quickActions.length === 0 ? null : <div className="quick-actions" aria-label={t(locale, "capture.quickActions")}>{snapshot.quickActions.map((action, index) => <button type="button" key={`${action.label}-${index}`} disabled={!canSend || sending} onClick={() => { void capturePopupApi.action(snapshot.generation, index); }}>{action.label}</button>)}</div>}
       <form onSubmit={(event) => { event.preventDefault(); if (snapshot !== undefined) void capturePopupApi.send(snapshot.captureId); }}>
-        <textarea ref={input} value={message} disabled={sending} maxLength={32_768}
+        <textarea ref={input} value={message} disabled={sending}
           placeholder={t(locale, "capture.messagePlaceholder")} aria-label={t(locale, "capture.messageLabel")}
           onChange={(event) => {
             if (generation === undefined) return;

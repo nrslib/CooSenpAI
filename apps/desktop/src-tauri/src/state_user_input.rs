@@ -18,6 +18,10 @@ impl DesktopState {
         attachment: UserMessageAttachment,
         tutorial_response_key: Option<&str>,
     ) -> Result<String, String> {
+        coosenpai_core::companion::validate_chat_message_length(
+            &message,
+            Locale::from_config(&self.runtime_config().ui.language),
+        )?;
         let result = enqueue_user_message(
             &self.runtime,
             message,

@@ -3,8 +3,8 @@ use super::super::{ProviderCall, ProviderError, ProviderName, SessionRequest};
 use serde_json::{json, Value};
 use std::path::Path;
 
-const REQUEST_LINE_LIMIT: usize = 2 * 1024 * 1024;
-const REQUEST_MESSAGE_LIMIT: usize = 1024 * 1024;
+const REQUEST_LINE_LIMIT: usize = 4 * 1024 * 1024;
+const REQUEST_MESSAGE_LIMIT: usize = 2 * 1024 * 1024;
 
 pub(super) fn send_request_value(
     id: &str,
@@ -47,7 +47,7 @@ pub(super) fn serialize_request_line(request: &Value) -> Result<Vec<u8>, Provide
         .is_some_and(|message| message.len() > REQUEST_MESSAGE_LIMIT)
     {
         return Err(invalid_output(
-            "provider bridge の message が 1 MiB を超えています。",
+            "provider bridge の message が 2 MiB を超えています。",
         ));
     }
     let mut line = serde_json::to_vec(request)
@@ -55,7 +55,7 @@ pub(super) fn serialize_request_line(request: &Value) -> Result<Vec<u8>, Provide
     line.push(b'\n');
     if line.len() > REQUEST_LINE_LIMIT {
         return Err(invalid_output(
-            "provider bridge の要求行が 2 MiB を超えています。",
+            "provider bridge の要求行が 4 MiB を超えています。",
         ));
     }
     Ok(line)

@@ -1651,8 +1651,8 @@ pub fn text(key: TextKey, locale: Locale) -> &'static str {
         (TextKey::IdentifierEmpty, Locale::En) => "The id cannot be empty.",
         (TextKey::MessageEmpty, Locale::Ja) => "message は空にできません",
         (TextKey::MessageEmpty, Locale::En) => "The message cannot be empty.",
-        (TextKey::MessageTooLong, Locale::Ja) => "message が長すぎます",
-        (TextKey::MessageTooLong, Locale::En) => "The message is too long.",
+        (TextKey::MessageTooLong, Locale::Ja) => "長すぎて送れません（いま {current} 字、上限 {limit} 字）",
+        (TextKey::MessageTooLong, Locale::En) => "Too long to send ({current} characters; the limit is {limit}).",
         (TextKey::ModelPopupOpenFailed, Locale::Ja) => "モデル変更を開けません: {error}",
         (TextKey::ModelPopupOpenFailed, Locale::En) => "Could not open model settings: {error}",
         (TextKey::ModelPopupCloseFailed, Locale::Ja) => "モデル変更を閉じられません: {error}",
@@ -1892,6 +1892,23 @@ pub fn text(key: TextKey, locale: Locale) -> &'static str {
             "Hello. I am speaking with your selected voice."
         }
     }
+}
+
+pub(crate) fn message_too_long(current: usize, limit: usize, locale: Locale) -> String {
+    fn grouped(value: usize) -> String {
+        let digits = value.to_string();
+        let mut result = String::new();
+        for (index, digit) in digits.chars().enumerate() {
+            if index > 0 && (digits.len() - index).is_multiple_of(3) {
+                result.push(',');
+            }
+            result.push(digit);
+        }
+        result
+    }
+    text(TextKey::MessageTooLong, locale)
+        .replace("{current}", &grouped(current))
+        .replace("{limit}", &grouped(limit))
 }
 
 pub fn localize_capture_message(message: &str, locale: Locale) -> String {

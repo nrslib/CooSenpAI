@@ -87,11 +87,16 @@ impl CompanionAgent {
         data: &mut CompanionPromptData,
         user: bool,
         source_ids: &[String],
-    ) -> Result<(), CompanionError> {
+        user_batch: Option<&super::user_prompt::UserPromptBatch>,
+        work_result: Option<&str>,
+    ) -> Result<Vec<String>, CompanionError> {
         data.recent_proactive_utterances = self.confirmed_recent_proactive_utterances();
         if self.needs_session_context {
-            data.previous_summary = self.previous_summary.clone();
-            data.recent_conversation_jsonl = self.conversation_jsonl_excluding(source_ids)?;
+            data.previous_summary = self
+                .previous_summary
+                .as_deref()
+                .map(|summary| helpers::bound_previous_summary(summary, self.locale));
+            data.recent_conversation_jsonl = Some(String::new());
             if user {
                 data.last_observation = None;
             }
@@ -109,7 +114,38 @@ impl CompanionAgent {
             (None, Some(session)) => Some(session.to_owned()),
             (None, None) => None,
         };
-        Ok(())
+        let system = self.system_prompt();
+        let work_result_bytes = match work_result {
+            Some(result) => helpers::prompt_budget_bytes(&super::provider_call::work_prompt(
+                String::new(),
+                Some(result),
+                self.locale,
+            )),
+            // 作業完了時も元の要求本文を保持できるよう、初回から結果の最大容量を空ける。
+            None if user && self.work_executor.is_some() => helpers::WORK_RESULT_PROMPT_MAX_BYTES,
+            None => 0,
+        };
+        let mut interrupted_ids = Vec::new();
+        if let Some(batch) = user_batch {
+            data.user_message = Some(String::new());
+            let budget = helpers::remaining_prompt_bytes(&system, &build_companion_prompt(data))
+                .saturating_sub(work_result_bytes);
+            let (message, ids) = super::user_prompt::format_user_messages_with_budget(
+                &batch.inputs,
+                &batch.interrupted_ids,
+                self.locale,
+                budget,
+            )?;
+            data.user_message = Some(message);
+            interrupted_ids = ids;
+        }
+        if self.needs_session_context {
+            let budget = helpers::remaining_prompt_bytes(&system, &build_companion_prompt(data))
+                .saturating_sub(work_result_bytes);
+            data.recent_conversation_jsonl =
+                self.conversation_jsonl_excluding(source_ids, budget)?;
+        }
+        Ok(interrupted_ids)
     }
 
     fn confirmed_recent_proactive_utterances(

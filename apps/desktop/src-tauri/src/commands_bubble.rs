@@ -232,7 +232,7 @@ pub async fn bubble_view_input<R: tauri::Runtime>(
     if let Input::Action { action, .. } = &payload {
         validate_id_for_locale(action, locale)?;
     }
-    if matches!(&payload, Input::Select { value, .. } | Input::Secret { value, .. } if value.len() > crate::commands::MAX_CHAT_BYTES)
+    if matches!(&payload, Input::Select { value, .. } | Input::Secret { value, .. } if value.len() > crate::commands::MAX_INPUT_BYTES)
     {
         return Err("入力文が長すぎます".into());
     }

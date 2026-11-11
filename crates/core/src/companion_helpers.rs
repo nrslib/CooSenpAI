@@ -3,6 +3,89 @@ use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+// 本文2 MiB・要求行4 MiBに合わせ、UTF-8とJSON escape後の半分の大きい方で計上し、64 KiB（行では128 KiB）の外枠余地を残す。
+pub(super) const COMPLETED_PROMPT_MAX_BYTES: usize = 2 * 1024 * 1024 - 64 * 1024;
+// 実行側の回答64 KiB×JSON escape最大6倍に、変更ファイル一覧・追加指示の余地を確保する。
+pub(super) const WORK_RESULT_PROMPT_MAX_BYTES: usize = 512 * 1024;
+// AIが生成する引継ぎ要約を32 KiBに抑え、最大の現在入力・添付に必要な容量を残す。
+const PREVIOUS_SUMMARY_MAX_BYTES: usize = 32 * 1024;
+
+pub(super) fn prompt_budget_bytes(value: &str) -> usize {
+    let escaped = serde_json::to_string(value)
+        .expect("text is serializable")
+        .len()
+        - 2;
+    value.len().max(escaped.div_ceil(2))
+}
+
+pub(super) fn remaining_prompt_bytes(system: &str, prompt: &str) -> usize {
+    COMPLETED_PROMPT_MAX_BYTES
+        .saturating_sub(prompt_budget_bytes(system))
+        .saturating_sub(prompt_budget_bytes(prompt))
+}
+
+pub(super) fn bound_previous_summary(summary: &str, locale: crate::locale::Locale) -> String {
+    bounded_context_text(summary, locale, |text| {
+        text.len() <= PREVIOUS_SUMMARY_MAX_BYTES
+    })
+    .expect("the summary budget fits a truncation notice")
+}
+
+pub(super) fn truncation_notice(locale: crate::locale::Locale) -> &'static str {
+    match locale {
+        crate::locale::Locale::Ja => "[…省略]",
+        crate::locale::Locale::En => "[…truncated]",
+    }
+}
+
+pub(super) fn bounded_context_message(
+    message: &str,
+    max_bytes: usize,
+    locale: crate::locale::Locale,
+    render: impl Fn(&str) -> String,
+) -> Option<String> {
+    bounded_context_text(message, locale, |text| render(text).len() <= max_bytes)
+        .map(|text| render(&text))
+}
+
+pub(super) fn bounded_context_text(
+    message: &str,
+    locale: crate::locale::Locale,
+    fits: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if fits(message) {
+        return Some(message.to_owned());
+    }
+    let notice = truncation_notice(locale);
+    if !fits(notice) {
+        return None;
+    }
+    let mut start = 0;
+    let mut end = message.len();
+    while start < end {
+        let mut middle = start + (end - start).div_ceil(2);
+        while !message.is_char_boundary(middle) {
+            middle -= 1;
+        }
+        if middle == start {
+            middle += message[start..]
+                .chars()
+                .next()
+                .expect("start precedes the end")
+                .len_utf8();
+            if middle > end {
+                break;
+            }
+        }
+        if fits(&format!("{}{notice}", &message[..middle])) {
+            start = middle;
+        } else {
+            end = middle - 1;
+        }
+    }
+    Some(format!("{}{notice}", &message[..start]))
+}
+
 pub(super) fn ordered_observation_image_paths(
     observations: &[ObservationRecord],
     observation_frame_paths: &HashMap<String, Vec<PathBuf>>,

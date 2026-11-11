@@ -3,12 +3,13 @@ import type { Provider, ProviderSession } from "./types.js";
 import { BridgeError } from "./errors.js";
 
 export const PROTOCOL_VERSION = 2;
-// 256 KiB のテキスト添付を二重の JSON escape と envelope 込みで運ぶ。
-export const REQUEST_LINE_MAX_BYTES = 2 * 1024 * 1024;
+// 10万字の本文を二重の JSON escape と添付・envelope 込みで運ぶ。
+export const REQUEST_LINE_MAX_BYTES = 4 * 1024 * 1024;
 export const RESPONSE_LINE_MAX_BYTES = 2 * 1024 * 1024;
 export const DELTA_MAX_BYTES = 256 * 1024;
 export const STREAM_MAX_BYTES = 8 * 1024 * 1024;
 export const PENDING_REQUEST_LIMIT = 32;
+const REQUEST_MESSAGE_MAX_BYTES = 2 * 1024 * 1024;
 
 interface RequestBase {
   readonly id: string;
@@ -203,7 +204,7 @@ function parseSend(record: Record<string, unknown>, id: string): SendRequest {
     ...(effort === undefined ? {} : { effort }),
     fastMode: record.fastMode,
     systemPrompt: string(record, "systemPrompt"),
-    message: string(record, "message"),
+    message: string(record, "message", REQUEST_MESSAGE_MAX_BYTES),
     ...(allowedTranscriptPaths === undefined ? {} : { allowedTranscriptPaths: allowedTranscriptPaths as string[] }),
     images: images as string[],
     ...(schema === undefined ? {} : { schema: schema as Record<string, unknown> }),
@@ -260,7 +261,7 @@ export function parseRequestLine(line: string): BridgeRequest {
         id,
         op: "append",
         targetId: string(record, "targetId", 128),
-        message: string(record, "message"),
+        message: string(record, "message", REQUEST_MESSAGE_MAX_BYTES),
         images: images as string[],
       };
     }

@@ -420,10 +420,7 @@ impl SpeechController {
         text: String,
     ) -> Result<String, String> {
         let locale = Locale::from_config(&state.runtime_config().ui.language);
-        let input = text.trim().to_owned();
-        if input.is_empty() {
-            return Err(locale_text(TextKey::SpeechInputEmpty, locale).to_owned());
-        }
+        let input = support::validate_confirmation_input(&text, locale)?.to_owned();
         let generation = state
             .dispatch_with_fence(
                 crate::command_guard::CommandSource::IpcSpeechPopup,

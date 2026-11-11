@@ -129,12 +129,12 @@ fn validate_popup(config: &Config, issues: &mut Vec<ConfigValidationIssue>) {
             }
             let message_path = format!("{path}[{index}].message");
             let message = action.message.trim();
-            if message.is_empty() || message.len() > super::POPUP_QUICK_ACTION_MESSAGE_MAX_BYTES {
+            if message.is_empty() || message.chars().count() > crate::companion::MAX_CHAT_CHARS {
                 issues.push(issue(
                     message_path,
                     format!(
-                        "1以上{}以下の UTF-8 byte で指定してください。",
-                        super::POPUP_QUICK_ACTION_MESSAGE_MAX_BYTES
+                        "1以上{}以下の表示文字列を指定してください。",
+                        crate::companion::MAX_CHAT_CHARS
                     ),
                 ));
             }

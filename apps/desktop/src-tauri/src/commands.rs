@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
-pub(super) const MAX_CHAT_BYTES: usize = 32 * 1024;
+pub(super) const MAX_INPUT_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
@@ -1079,7 +1079,7 @@ pub async fn model_picker_input(
     payload: crate::model_picker_presenter::ModelPickerInput,
 ) -> TauriIpcResult<()> {
     authorize_window(&window, CommandOrigin::ModelPopup)?;
-    if matches!(&payload, crate::model_picker_presenter::ModelPickerInput::Model { value } | crate::model_picker_presenter::ModelPickerInput::Effort { value } | crate::model_picker_presenter::ModelPickerInput::Provider { value } if value.len() > MAX_CHAT_BYTES)
+    if matches!(&payload, crate::model_picker_presenter::ModelPickerInput::Model { value } | crate::model_picker_presenter::ModelPickerInput::Effort { value } | crate::model_picker_presenter::ModelPickerInput::Provider { value } if value.len() > MAX_INPUT_BYTES)
     {
         return Err("入力文が長すぎます".into());
     }

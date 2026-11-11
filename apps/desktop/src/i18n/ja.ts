@@ -1284,7 +1284,7 @@ export const ja = {
       maxCount: "{count}件以下で指定してください。",
       labelInvalid: "1以上{count}以下の表示文字列を指定してください。",
       duplicateLabel: "同じ種類の定型文内で表示ラベルを重複させないでください。",
-      messageInvalid: "1以上{count}以下の UTF-8 byte で指定してください。",
+      messageInvalid: "空でない本文を指定してください。",
     },
     personaEditor: {
       aria: "性格を編集",

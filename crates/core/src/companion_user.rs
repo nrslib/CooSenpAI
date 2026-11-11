@@ -213,6 +213,7 @@ pub(crate) struct PreparedMidTurnInput {
 
 #[derive(Clone)]
 pub(crate) struct UserMessagePreparer {
+    pub(super) locale: Locale,
     pub(super) emotions: super::emotions::CompanionEmotions,
     pub(super) storage: Option<CompanionStorage>,
     pub(super) work_offer_store: Option<crate::work::WorkOfferStore>,
@@ -290,6 +291,7 @@ impl CompanionAgent {
         runtime_queue: Arc<std::sync::Mutex<VecDeque<PendingUserMessage>>>,
     ) -> UserMessagePreparer {
         UserMessagePreparer {
+            locale: self.locale,
             emotions: self.emotions.clone(),
             storage: self.storage.clone(),
             work_offer_store: self.work_offer_store.clone(),
@@ -760,7 +762,7 @@ impl CompanionAgent {
             .collect::<Vec<_>>();
         source_ids.extend(batch.interrupted_ids.iter().cloned());
         self.apply_memory_context(&mut data, &observations, &source_ids)?;
-        self.apply_session_context(&mut data, true, &source_ids)?;
+        self.apply_session_context(&mut data, true, &source_ids, Some(&batch), None)?;
         let prompt = build_companion_prompt(&data);
         if prompt.len() > MAX_BATCHED_USER_PROMPT_BYTES {
             return Ok(false);
@@ -809,7 +811,7 @@ impl CompanionAgent {
                 }
                 None => (None, None, None),
             };
-        let user_message = format_user_messages(inputs, interrupted_ids)?;
+        let user_message = format_user_messages(inputs, interrupted_ids, self.locale)?;
         let pending_speaker_name_conflict_selection = match (
             self.storage.as_ref(),
             speaker_id_resolver.as_ref(),

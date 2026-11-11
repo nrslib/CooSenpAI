@@ -922,11 +922,6 @@ impl UiPort for NativeUiPort {
                                         text(TextKey::MessageEmpty, locale),
                                     ));
                                 }
-                                if message.len() > crate::commands::MAX_CHAT_BYTES {
-                                    return Err(crate::command_guard::DispatchError::handler(
-                                        text(TextKey::MessageTooLong, locale),
-                                    ));
-                                }
                                 handler_state
                                     .command_enqueue_user_message(
                                         &context,

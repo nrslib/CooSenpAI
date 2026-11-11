@@ -1,4 +1,4 @@
-use crate::commands::{authorize_window, CommandOrigin, IpcResult, TauriIpcResult, MAX_CHAT_BYTES};
+use crate::commands::{authorize_window, CommandOrigin, IpcResult, TauriIpcResult};
 use crate::speech::{SpeechPopupSnapshot, SpeechSource};
 use crate::state::DesktopState;
 use crate::ui_commands::UserCommand;
@@ -159,9 +159,6 @@ pub async fn speech_popup_edit(
     payload: SpeechEditPayload,
 ) -> TauriIpcResult<()> {
     authorize_window(&window, CommandOrigin::SpeechPopup)?;
-    if payload.text.len() > MAX_CHAT_BYTES {
-        return Ok(IpcResult::failure("文章が長すぎます"));
-    }
     state.ui.input(
         UiView::SpeechPopup,
         UiEvent::CaptureCompleted(Box::new(crate::capture::CaptureEvent::VoiceEdit {

@@ -199,7 +199,7 @@ impl CompanionAgent {
         }
         self.latest_user_activity_at = self.latest_normal_user_conversation_at();
         if let Some(summary) = storage.load_summary()? {
-            self.previous_summary = Some(summary);
+            self.previous_summary = Some(helpers::bound_previous_summary(&summary, self.locale));
         }
         if self.session.is_none() {
             self.session = storage.load_session()?;
@@ -983,27 +983,41 @@ impl CompanionAgent {
     pub(super) fn conversation_jsonl_excluding(
         &self,
         excluded_ids: &[String],
+        max_bytes: usize,
     ) -> Result<Option<String>, CompanionError> {
         if self.conversation.is_empty() {
             return Ok(None);
         }
-        let mut entries = self
+        let entries = self
             .conversation
             .iter()
             .rev()
             .filter(|entry| !excluded_ids.contains(&entry.id) && !entry.is_response_failure())
             .take(20)
             .collect::<Vec<_>>();
-        entries.reverse();
-        let lines = entries
-            .into_iter()
-            .map(|entry| {
+        let mut remaining = max_bytes;
+        let mut lines = Vec::new();
+        for entry in entries {
+            let render = |message: &str| {
                 ordered_json_string(&serde_json::json!({
                     "role": entry.role,
-                    "message": entry.message,
+                    "message": message,
                 }))
-            })
-            .collect::<Vec<_>>();
+            };
+            let separator = if lines.is_empty() { 0 } else { 2 };
+            let Some(message) =
+                helpers::bounded_context_text(&entry.message, self.locale, |message| {
+                    helpers::prompt_budget_bytes(&render(message))
+                        <= remaining.saturating_sub(separator)
+                })
+            else {
+                break;
+            };
+            let line = render(&message);
+            remaining -= helpers::prompt_budget_bytes(&line) + separator;
+            lines.push(line);
+        }
+        lines.reverse();
         Ok(Some(lines.join("\n")))
     }
 
@@ -1097,6 +1111,7 @@ impl CompanionAgent {
         let Some(summary) = summary else {
             return Ok(());
         };
+        let summary = helpers::bound_previous_summary(&summary, self.locale);
         if let Some(storage) = &self.storage {
             storage.save_summary(&summary)?;
         }

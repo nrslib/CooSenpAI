@@ -14,7 +14,6 @@ interface Props {
 
 export const MAX_QUICK_ACTIONS = 12;
 const MAX_LABEL_CHARS = 40;
-const MAX_MESSAGE_BYTES = 32_768;
 const CONTROL_CHARACTER = /\p{Cc}/u;
 
 type MoveDirection = "up" | "down";
@@ -49,8 +48,8 @@ function localFieldError(actions: readonly PopupQuickAction[], index: number, fi
     if (actions.some((other, current) => current !== index && other.label.trim() === value)) {
       return t(locale, "settings.quickActions.duplicateLabel");
     }
-  } else if (value.length === 0 || new TextEncoder().encode(value).byteLength > MAX_MESSAGE_BYTES) {
-    return t(locale, "settings.quickActions.messageInvalid", { count: MAX_MESSAGE_BYTES });
+  } else if (value.length === 0) {
+    return t(locale, "settings.quickActions.messageInvalid");
   }
   return undefined;
 }

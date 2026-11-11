@@ -1,5 +1,6 @@
-use super::CompanionError;
+use super::{helpers, CompanionError};
 use crate::companion_storage::PendingUserMessage;
+use crate::locale::Locale;
 use crate::state::{ObservationRecord, PendingFrameContext};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -178,69 +179,166 @@ pub(super) fn format_pending_frame_contexts(inputs: &[PendingUserMessage]) -> Op
 pub(super) fn format_user_messages(
     inputs: &[PendingUserMessage],
     interrupted_ids: &[String],
+    locale: Locale,
 ) -> Result<String, CompanionError> {
+    format_user_messages_with_budget(
+        inputs,
+        interrupted_ids,
+        locale,
+        helpers::COMPLETED_PROMPT_MAX_BYTES,
+    )
+    .map(|(message, _)| message)
+}
+
+pub(super) fn format_user_messages_with_budget(
+    inputs: &[PendingUserMessage],
+    interrupted_ids: &[String],
+    locale: Locale,
+    max_bytes: usize,
+) -> Result<(String, Vec<String>), CompanionError> {
     if let [input] = inputs {
-        return format_single_user_message(input);
+        return Ok((format_single_user_message(input)?, Vec::new()));
     }
-    Ok(format!(
-        "以下のユーザー発言に、順番どおり1つの返事でまとめて答えてください。\n{}",
-        format_user_message_lines(inputs, interrupted_ids)?,
-    ))
+    let prefix = "以下のユーザー発言に、順番どおり1つの返事でまとめて答えてください。\n";
+    let (lines, ids) = format_user_message_lines(
+        inputs,
+        interrupted_ids,
+        locale,
+        max_bytes.saturating_sub(helpers::prompt_budget_bytes(prefix)),
+    );
+    Ok((format!("{prefix}{lines}"), ids))
 }
 
 pub(super) fn format_appended_user_message(
     input: &PendingUserMessage,
+    locale: Locale,
 ) -> Result<String, CompanionError> {
-    format_appended_user_messages(std::slice::from_ref(input), &[])
+    format_appended_user_messages(std::slice::from_ref(input), &[], locale)
+        .map(|(message, _)| message)
 }
 
 pub(super) fn format_appended_user_messages(
     inputs: &[PendingUserMessage],
     interrupted_ids: &[String],
-) -> Result<String, CompanionError> {
-    Ok(format!(
-        "言い足しです。まだ返事を確定せず、この発言も含めて1つの返事にまとめてください。\n{}",
-        format_user_message_lines(inputs, interrupted_ids)?,
-    ))
+    locale: Locale,
+) -> Result<(String, Vec<String>), CompanionError> {
+    let prefix =
+        "言い足しです。まだ返事を確定せず、この発言も含めて1つの返事にまとめてください。\n";
+    let (lines, ids) = format_user_message_lines(
+        inputs,
+        interrupted_ids,
+        locale,
+        helpers::COMPLETED_PROMPT_MAX_BYTES.saturating_sub(helpers::prompt_budget_bytes(prefix)),
+    );
+    Ok((format!("{prefix}{lines}"), ids))
 }
 
 fn format_user_message_lines(
     inputs: &[PendingUserMessage],
     interrupted_ids: &[String],
-) -> Result<String, CompanionError> {
+    locale: Locale,
+    max_bytes: usize,
+) -> (String, Vec<String>) {
     let mut attachment_index = 0usize;
-    let lines = inputs
+    let mut lines = Vec::new();
+    for input in inputs {
+        let interrupted = interrupted_ids.contains(&input.id);
+        let index = input
+            .attachment_path
+            .as_ref()
+            .filter(|_| !interrupted)
+            .map(|_| {
+                attachment_index += 1;
+                attachment_index
+            });
+        lines.push((input, index));
+    }
+    let mut selected = Vec::new();
+    let mut remaining = max_bytes;
+    for (input, index) in &lines {
+        if !interrupted_ids.contains(&input.id) {
+            let line = render_user_message(
+                input,
+                *index,
+                false,
+                &input.message,
+                input.attachment_text.as_deref(),
+            );
+            remaining = remaining.saturating_sub(helpers::prompt_budget_bytes(&line) + 2);
+            selected.push((input.id.clone(), line));
+        }
+    }
+    let mut selected_ids = Vec::new();
+    for (input, index) in lines
         .iter()
-        .map(|input| {
-            let interrupted = interrupted_ids.contains(&input.id);
-            let index = input
-                .attachment_path
+        .rev()
+        .filter(|(input, _)| interrupted_ids.contains(&input.id))
+    {
+        let render = |message: &str, attachment: Option<&str>| {
+            render_user_message(input, *index, true, message, attachment)
+        };
+        let budget = remaining.saturating_sub(2);
+        let fits = |message: &str, attachment: Option<&str>| {
+            helpers::prompt_budget_bytes(&render(message, attachment)) <= budget
+        };
+        let line = if fits(&input.message, input.attachment_text.as_deref()) {
+            render(&input.message, input.attachment_text.as_deref())
+        } else {
+            let attachment_notice = input
+                .attachment_text
                 .as_ref()
-                .filter(|_| !interrupted)
-                .map(|_| {
-                    attachment_index = attachment_index.saturating_add(1);
-                    attachment_index
-                });
-            let mut line = serde_json::to_string(&BatchedUserPrompt {
-                id: &input.id,
-                message: &input.message,
-                attachment_index: index,
-                attachment_text: input.attachment_text.as_deref(),
-            })
-            .map_err(CompanionError::from)?;
-            if interrupted {
-                line.insert_str(0, &format!("{REPLAY_NOTICE}\n"));
-                line.push('\n');
-                line.push_str(INTERRUPTION_NOTICE);
-                if input.attachment_path.is_some() {
-                    line.push('\n');
-                    line.push_str(INTERRUPTED_IMAGE_NOTICE);
-                }
-            }
-            Ok(line)
-        })
-        .collect::<Result<Vec<_>, CompanionError>>()?;
-    Ok(lines.join("\n"))
+                .map(|_| helpers::truncation_notice(locale));
+            let Some(message) = helpers::bounded_context_text(&input.message, locale, |message| {
+                fits(message, attachment_notice)
+            }) else {
+                break;
+            };
+            let attachment = input.attachment_text.as_ref().map(|text| {
+                helpers::bounded_context_text(text, locale, |text| fits(&message, Some(text)))
+                    .expect("the attachment notice already fits")
+            });
+            render(&message, attachment.as_deref())
+        };
+        remaining -= helpers::prompt_budget_bytes(&line) + 2;
+        selected.push((input.id.clone(), line));
+        selected_ids.push(input.id.clone());
+    }
+    selected.sort_by_key(|(id, _)| inputs.iter().position(|input| &input.id == id));
+    selected_ids.reverse();
+    (
+        selected
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        selected_ids,
+    )
+}
+
+fn render_user_message(
+    input: &PendingUserMessage,
+    index: Option<usize>,
+    interrupted: bool,
+    message: &str,
+    attachment_text: Option<&str>,
+) -> String {
+    let mut line = serde_json::to_string(&BatchedUserPrompt {
+        id: &input.id,
+        message,
+        attachment_index: index,
+        attachment_text,
+    })
+    .expect("user prompt is serializable");
+    if interrupted {
+        line.insert_str(0, &format!("{REPLAY_NOTICE}\n"));
+        line.push('\n');
+        line.push_str(INTERRUPTION_NOTICE);
+        if input.attachment_path.is_some() {
+            line.push('\n');
+            line.push_str(INTERRUPTED_IMAGE_NOTICE);
+        }
+    }
+    line
 }
 
 fn format_single_user_message(input: &PendingUserMessage) -> Result<String, CompanionError> {

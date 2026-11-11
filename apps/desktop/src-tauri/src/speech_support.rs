@@ -5,6 +5,15 @@ use coosenpai_core::ports::{RuntimeLogger, SpeechKeyStatePort, SpeechPermissionK
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(super) fn validate_confirmation_input(text: &str, locale: Locale) -> Result<&str, String> {
+    let input = text.trim();
+    if input.is_empty() {
+        return Err(coosenpai_core::locale::text(TextKey::SpeechInputEmpty, locale).to_owned());
+    }
+    coosenpai_core::companion::validate_chat_message_length(input, locale)?;
+    Ok(input)
+}
+
 pub(super) async fn send_chat_from_callback(
     controller: &SpeechController,
     state: &Arc<DesktopState>,

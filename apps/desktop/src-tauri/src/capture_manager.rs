@@ -1983,23 +1983,43 @@ impl CapturePresenter {
                     reply,
                 },
             ) if content.id == capture_id && self.popup_snapshot.is_some() => {
-                self.draft = message.clone();
-                self.send_error = None;
-                self.run(
-                    CaptureEffect::Send {
-                        generation,
-                        content: content.clone(),
-                        message,
-                    },
-                    CaptureTask::Send(generation),
+                let locale = coosenpai_core::locale::Locale::from_config(
+                    &self
+                        .popup_snapshot
+                        .as_ref()
+                        .expect("popup snapshot")
+                        .language,
                 );
-                self.set_state(CaptureState::Sending {
-                    kind,
-                    generation,
-                    content,
-                    operation: SendOperation { reply },
-                });
-                self.render_input();
+                if let Err(error) =
+                    coosenpai_core::companion::validate_chat_message_length(&message, locale)
+                {
+                    self.set_state(CaptureState::Popup {
+                        kind,
+                        generation,
+                        content,
+                    });
+                    self.send_error = Some(error.clone());
+                    self.render_input();
+                    let _ = reply.send(Err(error));
+                } else {
+                    self.draft = message.clone();
+                    self.send_error = None;
+                    self.run(
+                        CaptureEffect::Send {
+                            generation,
+                            content: content.clone(),
+                            message,
+                        },
+                        CaptureTask::Send(generation),
+                    );
+                    self.set_state(CaptureState::Sending {
+                        kind,
+                        generation,
+                        content,
+                        operation: SendOperation { reply },
+                    });
+                    self.render_input();
+                }
             }
             (
                 CaptureState::Sending {

@@ -35406,11 +35406,12 @@ var BoundedJsonlReader = class {
 // src/protocol.ts
 import { isAbsolute as isAbsolute3 } from "node:path";
 var PROTOCOL_VERSION = 2;
-var REQUEST_LINE_MAX_BYTES = 2 * 1024 * 1024;
+var REQUEST_LINE_MAX_BYTES = 4 * 1024 * 1024;
 var RESPONSE_LINE_MAX_BYTES = 2 * 1024 * 1024;
 var DELTA_MAX_BYTES = 256 * 1024;
 var STREAM_MAX_BYTES = 8 * 1024 * 1024;
 var PENDING_REQUEST_LIMIT = 32;
+var REQUEST_MESSAGE_MAX_BYTES = 2 * 1024 * 1024;
 var BASE_KEYS = ["id", "op"];
 var OPEN_KEYS = [...BASE_KEYS, "provider"];
 var RESOLVE_KEYS = [...BASE_KEYS, "provider", "model", "executable", "cwd"];
@@ -35534,7 +35535,7 @@ function parseSend(record, id2) {
     ...effort3 === void 0 ? {} : { effort: effort3 },
     fastMode: record.fastMode,
     systemPrompt: string(record, "systemPrompt"),
-    message: string(record, "message"),
+    message: string(record, "message", REQUEST_MESSAGE_MAX_BYTES),
     ...allowedTranscriptPaths === void 0 ? {} : { allowedTranscriptPaths },
     images,
     ...schema === void 0 ? {} : { schema },
@@ -35590,7 +35591,7 @@ function parseRequestLine(line) {
         id: id2,
         op: "append",
         targetId: string(record, "targetId", 128),
-        message: string(record, "message"),
+        message: string(record, "message", REQUEST_MESSAGE_MAX_BYTES),
         images
       };
     }

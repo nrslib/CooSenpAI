@@ -231,7 +231,13 @@ impl CompanionAgent {
                 self.prepare_call_session(true, &outcome.source_ids, response_cancel.clone())
                     .await?;
                 let mut completion_data = outcome.data.clone();
-                self.apply_session_context(&mut completion_data, true, &outcome.source_ids)?;
+                self.apply_session_context(
+                    &mut completion_data,
+                    true,
+                    &outcome.source_ids,
+                    None,
+                    Some(answer.message()),
+                )?;
                 self.call_provider(
                     ProviderTurn {
                         work_result: Some(answer.message()),
@@ -323,7 +329,19 @@ impl CompanionAgent {
             None => self.conversation.clone(),
         };
         // 今回の入力と直近の実ユーザー発言だけをホストが渡す。添付本文や観察は含めない。
-        let prior_user_messages = history
+        let current_inputs = inputs
+            .iter()
+            .map(|input| input.message.clone())
+            .collect::<Vec<_>>();
+        let size = current_inputs.iter().map(String::len).sum::<usize>() + proposal.summary.len();
+        if size > BRIEF_LIMIT {
+            return Ok(ChatWorkOutcome::Stopped(
+                "依頼の文脈が長すぎます。作業内容を短くまとめて、もう一度依頼してください。".into(),
+            ));
+        }
+        let mut remaining = BRIEF_LIMIT - size;
+        let mut prior_user_messages = Vec::new();
+        for entry in history
             .iter()
             .filter(|entry| {
                 entry.role == ConversationRole::User
@@ -332,28 +350,24 @@ impl CompanionAgent {
             })
             .rev()
             .take(PRIOR_MESSAGE_LIMIT)
-            .map(|entry| entry.message.clone())
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        {
+            let Some(message) = helpers::bounded_context_message(
+                &entry.message,
+                remaining,
+                self.locale,
+                str::to_owned,
+            ) else {
+                break;
+            };
+            remaining -= message.len();
+            prior_user_messages.push(message);
+        }
+        prior_user_messages.reverse();
         let brief = WorkBrief {
-            current_inputs: inputs.iter().map(|input| input.message.clone()).collect(),
+            current_inputs,
             prior_user_messages,
             proposal: proposal.summary,
         };
-        let size = brief
-            .current_inputs
-            .iter()
-            .chain(&brief.prior_user_messages)
-            .map(String::len)
-            .sum::<usize>()
-            + brief.proposal.len();
-        if size > BRIEF_LIMIT {
-            return Ok(ChatWorkOutcome::Stopped(
-                "依頼の文脈が長すぎます。作業内容を短くまとめて、もう一度依頼してください。".into(),
-            ));
-        }
         let result = executor
             .execute(
                 &input.id,

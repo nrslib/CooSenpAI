@@ -44,7 +44,6 @@ pub const DEFAULT_OBSERVER_DAILY_CALL_LIMIT: u32 = 1_000;
 pub const PENDING_DELIVERY_ITEM_MAX_BYTES: usize = 1_052_672;
 pub const POPUP_QUICK_ACTION_LIMIT: usize = 12;
 pub const POPUP_QUICK_ACTION_LABEL_MAX_CHARS: usize = 40;
-pub const POPUP_QUICK_ACTION_MESSAGE_MAX_BYTES: usize = 32 * 1_024;
 pub const NUMERIC_CONFIG_PATHS: &[&str] = &[
     "watch.sendDebounceMs",
     "watch.framesPerSend",

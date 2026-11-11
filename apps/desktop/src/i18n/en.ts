@@ -1287,7 +1287,7 @@ export const en = {
       maxCount: "Specify no more than {count} items.",
       labelInvalid: "Specify a display string from 1 to {count} characters.",
       duplicateLabel: "Display labels must be unique within the same kind of quick action.",
-      messageInvalid: "Specify 1 to {count} UTF-8 bytes.",
+      messageInvalid: "Specify a non-empty message.",
     },
     personaEditor: {
       aria: "Edit personality",

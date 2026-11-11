@@ -633,12 +633,16 @@ impl UserMessagePreparer {
             _ => vec![input.clone()],
         };
         let batch = super::user_prompt::UserPromptBatch::new(&inputs, self.storage.as_ref())?;
-        let message = if batch.interrupted_ids.is_empty() {
-            format_appended_user_message(input)?
+        let (message, interrupted_input_ids) = if batch.interrupted_ids.is_empty() {
+            (
+                format_appended_user_message(input, self.locale)?,
+                Vec::new(),
+            )
         } else {
             super::user_prompt::format_appended_user_messages(
                 &batch.inputs,
                 &batch.interrupted_ids,
+                self.locale,
             )?
         };
         Ok(super::user::PreparedMidTurnInput {
@@ -647,7 +651,7 @@ impl UserMessagePreparer {
                 message,
                 images,
             },
-            interrupted_input_ids: batch.interrupted_ids,
+            interrupted_input_ids,
         })
     }
 }
