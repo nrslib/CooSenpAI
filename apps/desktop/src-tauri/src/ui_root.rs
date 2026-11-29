@@ -890,6 +890,8 @@ impl<P: UiPort> UiRoot<P> {
             event @ (UiEvent::BubbleExpiry(_)
             | UiEvent::BubbleEdgePoll { .. }
             | UiEvent::BubbleEdgeRecallReset
+            | UiEvent::BubbleDisplaysChanged
+            | UiEvent::BubbleWindowRemoved(_)
             | UiEvent::ThoughtObserved { .. }
             | UiEvent::ThoughtFlushExpired(_)
             | UiEvent::ThoughtClear { .. }) => vec![UiEffect::Deliver {
@@ -1295,29 +1297,29 @@ impl<P: UiPort> UiRoot<P> {
                 _ => vec![deliver(source, ViewCommand::Front)],
             },
             UiEvent::RequestFocus => Vec::new(),
-            UiEvent::PointerPassthrough
+            UiEvent::PointerPassthrough(window)
                 if self.model.active_operation.is_none() && !self.operation_busy =>
             {
                 vec![
-                    UiEffect::Pointer(false),
+                    UiEffect::Pointer(false, Some(window.clone())),
                     UiEffect::Run(UiTask::Delay {
                         duration: std::time::Duration::from_millis(300),
-                        event: UiEvent::RestorePointer,
+                        event: UiEvent::RestorePointer(window),
                     }),
                 ]
             }
-            UiEvent::PointerPassthrough => Vec::new(),
-            UiEvent::RestorePointer
+            UiEvent::PointerPassthrough(_) => Vec::new(),
+            UiEvent::RestorePointer(window)
                 if self.model.active_operation.is_none() && !self.operation_busy =>
             {
                 vec![UiEffect::Deliver {
                     child: PresenterId::Bubble,
-                    event: UiEvent::RestorePointer,
+                    event: UiEvent::RestorePointer(window),
                 }]
             }
-            UiEvent::RestorePointer => vec![UiEffect::Run(UiTask::Delay {
+            UiEvent::RestorePointer(window) => vec![UiEffect::Run(UiTask::Delay {
                 duration: std::time::Duration::from_millis(300),
-                event: UiEvent::RestorePointer,
+                event: UiEvent::RestorePointer(window),
             })],
             UiEvent::NotificationRequested {
                 record,

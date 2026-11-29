@@ -140,7 +140,7 @@ impl DesktopState {
                 return;
             }
         };
-        self.publish_bubble_edge_poll(config.revision, observation.at_edge);
+        self.publish_bubble_edge_poll(config.revision, observation);
     }
 
     async fn bubble_edge_recall_is_suppressed(
@@ -175,7 +175,12 @@ impl DesktopState {
         }
     }
 
-    fn publish_bubble_edge_poll(&self, config_revision: u64, at_edge: bool) {
+    fn publish_bubble_edge_poll(
+        &self,
+        config_revision: u64,
+        observation: crate::window_bubble::BubbleEdgeCheck,
+    ) {
+        let at_edge = observation.at_edge;
         let next = if at_edge {
             crate::bubble_edge_recall::EDGE_POLL_AT_EDGE
         } else {
@@ -204,6 +209,7 @@ impl DesktopState {
             crate::ui_events::UiView::Bubble,
             crate::ui_events::UiEvent::BubbleEdgePoll {
                 at_edge,
+                edge_display: observation.edge_display,
                 config_revision,
             },
         );

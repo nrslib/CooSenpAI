@@ -8,7 +8,7 @@ import type { WorkSnapshot } from "./work.js";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-import type { AppSnapshot, BubbleSnapshot, CapturePopupSnapshot, CompanionModelCatalog, ConfigPatch, ConversationLogPage, CooSenpaiConfig, DataFlowLog, DebugWakeResult, IpcResult, LicenseDocument, MemoryCatalog, PersonaDocument, PersonaOption, ProviderApiKeyStatus, ProviderModelOptions, ProviderName, RunningApplication, SettingsAppearancePreviewPayload, SpeakerDirectory, SpeakerManagementPayload, SpeakerRenamePayload, SpeechPopupSnapshot, WorkOfferProjection } from "./types.js";
+import type { AppSnapshot, Assertiveness, BubbleSnapshot, CapturePopupSnapshot, CompanionModelCatalog, ConfigPatch, ConversationLogPage, CooSenpaiConfig, DataFlowLog, DebugWakeResult, IpcResult, LicenseDocument, MemoryCatalog, PersonaDocument, PersonaOption, ProviderApiKeyStatus, ProviderModelOptions, ProviderName, RunningApplication, SettingsAppearancePreviewPayload, SpeakerDirectory, SpeakerManagementPayload, SpeakerRenamePayload, SpeechPopupSnapshot, WorkOfferProjection } from "./types.js";
 
 // 各 WebView は独立した JS コンテキストなので、最後に受け取った snapshot の言語を
 // IPC の transport 例外にも使う。最初の snapshot 前は config の既定値 ja とする。
@@ -132,7 +132,7 @@ export const desktopApi = {
   openModelPopup: (): Promise<IpcResult<null>> => call("model_popup_open"),
   openDetails: (): Promise<IpcResult<null>> => call("details_open"),
   previewSettingsAppearance: (preview?: SettingsAppearancePreviewPayload): Promise<IpcResult<null>> => call("settings_appearance_preview", { payload: preview ?? null }),
-  setAssertiveness: (value: "low" | "normal" | "high"): Promise<IpcResult<CooSenpaiConfig>> => call("companion_assertiveness_set", { payload: { value } }),
+  setAssertiveness: (value: Assertiveness): Promise<IpcResult<CooSenpaiConfig>> => call("companion_assertiveness_set", { payload: { value } }),
   listPersonas: (): Promise<IpcResult<readonly PersonaOption[]>> => call("persona_list"),
   providerModels: (): Promise<IpcResult<readonly ProviderModelOptions[]>> => call("provider_models"),
   providerApiKeys: (): Promise<IpcResult<ProviderApiKeyStatus>> => call("provider_api_keys_get"),

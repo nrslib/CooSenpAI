@@ -42,15 +42,17 @@ impl BubblePresenter {
             UiEvent::BubbleFocused(focused) => {
                 Handling::Handled(vec![UiEffect::BubbleFocused(focused)])
             }
-            UiEvent::RestorePointer => Handling::Handled(vec![UiEffect::Pointer(
+            UiEvent::RestorePointer(window) => Handling::Handled(vec![UiEffect::Pointer(
                 self.snapshot
                     .as_ref()
                     .is_some_and(|snapshot| !snapshot.records.is_empty()),
+                Some(window),
             )]),
-            UiEvent::BubbleResize(height) => Handling::Handled(
+            UiEvent::BubbleResize { window, height } => Handling::Handled(
                 self.snapshot
                     .as_ref()
                     .map(|snapshot| UiEffect::BubbleResize {
+                        window,
                         height,
                         position: snapshot.position.clone(),
                         display: self.display.clone(),
@@ -90,11 +92,11 @@ impl BubblePresenter {
                 self.presentation
                     .transition::<BubbleContent, BubbleContent>(PresentationEvent::Hide);
             }
-            self.render(snapshot, display)
+            self.render(snapshot, display, false)
         } else if self.presentation.state() != crate::presentation::PresentationState::Shown {
             self.present(PresentationEvent::Open(BubbleContent { snapshot, display }))
         } else {
-            self.render(snapshot, display)
+            self.render(snapshot, display, false)
         }
     }
 
@@ -102,6 +104,7 @@ impl BubblePresenter {
         &mut self,
         snapshot: Arc<crate::bubbles::BubbleSnapshot>,
         display: String,
+        force_layout: bool,
     ) -> Handling {
         if self
             .snapshot
@@ -128,11 +131,14 @@ impl BubblePresenter {
             .as_ref()
             .is_some_and(|snapshot| !snapshot.records.is_empty());
         let has_content = !snapshot.records.is_empty();
-        let layout = self
-            .snapshot
-            .as_ref()
-            .is_none_or(|previous| previous.position != snapshot.position)
+        let layout = force_layout
+            || self
+                .snapshot
+                .as_ref()
+                .is_none_or(|previous| previous.position != snapshot.position)
             || self.display != display;
+        let render_before_controls = self.display == "all" || display == "all";
+        let switch_to_single_display = self.display == "all" && display != "all" && has_content;
         self.snapshot = Some(snapshot.clone());
         self.display = display.clone();
         let mut effects = vec![
@@ -144,14 +150,18 @@ impl BubblePresenter {
                 reply_anchor: None,
             },
         ];
+        if render_before_controls {
+            // Reconciliation can switch recipients even when the display setting stays the same.
+            effects.swap(0, 1);
+        }
         if has_content != had_content {
             self.edge_recall = crate::bubble_edge_recall::suspend_edge_recall(self.edge_recall);
         }
-        if has_content && !had_content {
-            effects.push(UiEffect::Pointer(true));
+        if has_content && (!had_content || switch_to_single_display) {
+            effects.push(UiEffect::Pointer(true, None));
         }
         if !has_content && had_content {
-            effects.push(UiEffect::Pointer(false));
+            effects.push(UiEffect::Pointer(false, None));
             effects.push(UiEffect::Run(UiTask::Delay {
                 duration: crate::bubbles::BUBBLE_EXIT_FADE,
                 event: UiEvent::BubbleHideExpired(snapshot.generation),
@@ -176,10 +186,23 @@ impl BubblePresenter {
                     duration: std::time::Duration::from_millis(25),
                     event: UiEvent::BubbleTypingTick(self.typing_epoch),
                 }));
+            } else if layout || self.display == "all" {
+                if let Some((id, revealed, _)) = self.typing.as_ref() {
+                    effects.push(UiEffect::BubbleTyping {
+                        id: id.clone(),
+                        revealed: Some(*revealed),
+                    });
+                }
             }
         } else {
             self.typing_epoch += 1;
             self.typing = None;
+        }
+        if switch_to_single_display {
+            effects.push(UiEffect::View {
+                view: PresenterId::Bubble,
+                command: ViewCommand::Show,
+            });
         }
         Handling::Handled(effects)
     }
@@ -191,9 +214,12 @@ impl BubblePresenter {
                 event: UiEvent::BubbleWindow(PresentationEvent::Loaded { generation, result: Ok(Some(request)) }),
             }],
             PresentationAction::Show(content) => {
-                let Handling::Handled(mut effects) = self.render(content.snapshot, content.display) else { unreachable!() };
-                effects.push(UiEffect::Pointer(true));
-                effects.push(UiEffect::View { view: PresenterId::Bubble, command: ViewCommand::Show });
+                let show_single_display = self.display != "all" && content.display != "all";
+                let Handling::Handled(mut effects) = self.render(content.snapshot, content.display, false) else { unreachable!() };
+                effects.push(UiEffect::Pointer(true, None));
+                if show_single_display {
+                    effects.push(UiEffect::View { view: PresenterId::Bubble, command: ViewCommand::Show });
+                }
                 effects
             }
             PresentationAction::Hide | PresentationAction::Unavailable => self.hide(),
@@ -214,7 +240,7 @@ impl BubblePresenter {
         self.typing_epoch += 1;
         self.typing = None;
         let mut effects = vec![
-            UiEffect::Pointer(false),
+            UiEffect::Pointer(false, None),
             UiEffect::View {
                 view: PresenterId::Bubble,
                 command: ViewCommand::Hide,

@@ -427,6 +427,7 @@ pub trait SpeechPort: Send + Sync {
         &self,
         locale: &str,
         input_device: &str,
+        mode: &str,
         cancellation: CancellationToken,
     ) -> Result<SpeechSession, PortError>;
 }

@@ -11,13 +11,14 @@ impl BubbleClickHost for DesktopState {
 
     async fn input_view(
         &self,
+        window: String,
         input: crate::bubble_controls_presenter::BubbleViewInput,
     ) -> Result<(), String> {
         let ui = self.ui.clone();
         ui.request(
             crate::ui_events::UiView::Bubble,
             crate::ui_events::UiEvent::BubbleView(
-                crate::bubble_controls_presenter::BubbleViewEvent::Input(input),
+                crate::bubble_controls_presenter::BubbleViewEvent::Input { window, input },
             ),
         )
         .await

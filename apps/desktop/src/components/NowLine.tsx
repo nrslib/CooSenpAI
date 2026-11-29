@@ -1,12 +1,12 @@
 import { useEffect, useState, type ReactElement } from "react";
 
-import type { AppSnapshot } from "../types.js";
+import { ASSERTIVENESS_LEVELS, type AppSnapshot, type Assertiveness } from "../types.js";
 import { effectiveAssertiveness, nowLine } from "../view-model.js";
 import { InfoIcon } from "./LineIcons.js";
 import { useI18n } from "../i18n/index.js";
 import { renderUiText, type StatusView } from "../app-view.js";
 
-export function NowLine({ snapshot, observerError, onOpenDetails, onAssertiveness }: { readonly snapshot: AppSnapshot; readonly observerError: StatusView["observerError"]; readonly onOpenDetails: () => void; readonly onAssertiveness: (value: "low" | "normal" | "high") => void }): ReactElement {
+export function NowLine({ snapshot, observerError, onOpenDetails, onAssertiveness }: { readonly snapshot: AppSnapshot; readonly observerError: StatusView["observerError"]; readonly onOpenDetails: () => void; readonly onAssertiveness: (value: Assertiveness) => void }): ReactElement {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
@@ -22,7 +22,7 @@ export function NowLine({ snapshot, observerError, onOpenDetails, onAssertivenes
   return <section className="now-section">
     <div className="assertiveness-chips" role="group" aria-label={t("now.distance")}>
       <span className="assertiveness-temporary-note">{t("now.temporary")}</span>
-      {([ ["low", "now.low"], ["normal", "now.normal"], ["high", "now.high"] ] as const).map(([value, key]) => <button key={value} type="button" aria-pressed={selectedAssertiveness === value} onClick={() => onAssertiveness(value)}>{t(key)}</button>)}
+      {ASSERTIVENESS_LEVELS.map((value) => <button key={value} type="button" aria-pressed={selectedAssertiveness === value} onClick={() => onAssertiveness(value)}>{t(`now.${value}`)}</button>)}
     </div>
     <div className="now-line">
       <span>{nowLine(snapshot, now, locale, projectedObserverError)}</span>

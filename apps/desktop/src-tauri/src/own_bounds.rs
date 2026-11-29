@@ -128,7 +128,7 @@ fn collect_bounds_from(
 fn own_window_kind(label: &str) -> OwnWindowKind {
     match label {
         "main" => OwnWindowKind::Main,
-        "bubble" => OwnWindowKind::Bubble,
+        label if crate::window_bubble::is_bubble_window(label) => OwnWindowKind::Bubble,
         "avatar" => OwnWindowKind::Avatar,
         "thought-bubble" | "thought" => OwnWindowKind::Thought,
         "details" => OwnWindowKind::Details,

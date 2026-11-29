@@ -21,7 +21,7 @@ export interface WorkOfferInput { readonly offerId: string; readonly operationGe
 export interface WorkOfferProjection { readonly revision: number; readonly offer?: WorkOffer | null; readonly operationGeneration: number; readonly busy: boolean; readonly error?: string | null }
 export type LicenseDocument = "license" | "eula" | "eula-en" | "third-party-notices" | "cc-by-4.0" | "wespeaker-apache-2.0";
 export type NotificationPriority = "none" | "info" | "warning" | "critical";
-export type BubbleDisplaySelection = "main" | "cursor" | "front" | `display:${string}`;
+export type BubbleDisplaySelection = "main" | "cursor" | "front" | "all" | `display:${string}`;
 export interface PersonaOption { readonly id: string; readonly displayName: string; readonly builtin: boolean }
 export interface ProviderModelOptions { readonly provider: ProviderName; readonly defaultModel: string; readonly candidates: readonly string[]; readonly efforts: readonly string[]; readonly modelEfforts: Readonly<Record<string, readonly string[]>>; readonly fastMode: boolean }
 export interface ModelCatalogProvider {
@@ -186,6 +186,9 @@ export interface ObserverConfig {
   readonly hearing: ObserverProfile;
 }
 
+export const ASSERTIVENESS_LEVELS = ["low", "normal", "high", "presentation"] as const;
+export type Assertiveness = (typeof ASSERTIVENESS_LEVELS)[number];
+
 export interface CompanionConfig {
   readonly emotionsEnabled: boolean;
   readonly provider: ProviderName;
@@ -199,7 +202,7 @@ export interface CompanionConfig {
   readonly executable?: string | null;
   readonly persona: string;
   readonly displayName: string;
-  readonly assertiveness: "low" | "normal" | "high";
+  readonly assertiveness: Assertiveness;
   readonly stallTimeoutMs: number;
   readonly timeoutMs: number;
   readonly dailyProactiveLimit: number | null;
@@ -588,7 +591,7 @@ export interface AppSnapshot {
   readonly companionProviderLabel: string;
   readonly companionDisplayName: string;
   readonly temporaryAssertiveness?: {
-    readonly value: "low" | "normal" | "high";
+    readonly value: Assertiveness;
     readonly expiresAt: string;
   };
   readonly conversation: readonly ConversationEntry[];

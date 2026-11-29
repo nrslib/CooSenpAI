@@ -6,6 +6,7 @@ use super::{
     MemoryConfig, NotificationConfig, ObserverConfig, ObserverProfile, OcrGateConfig, PopupConfig,
     RetentionConfig, SpeechConfig, TriggerConfig, UiConfig, VoiceOutputConfig, WatchConfig,
 };
+use crate::companion_assertiveness::ASSERTIVENESS_LEVELS;
 #[path = "config_parse_helpers.rs"]
 mod helpers;
 #[path = "config_parse_keymap.rs"]
@@ -600,7 +601,7 @@ fn bubble_display(object: &Map<String, Value>, issues: &mut Vec<ConfigValidation
     if !super::is_valid_bubble_display(&value) {
         issues.push(issue(
             "bubble.display",
-            "main / cursor / front / display:<UUID> のいずれかで指定してください。",
+            "main / cursor / front / all / display:<UUID> のいずれかで指定してください。",
         ));
         "main".to_owned()
     } else {
@@ -1086,7 +1087,7 @@ fn parse_companion(
             object,
             "assertiveness",
             "normal",
-            &["low", "normal", "high"],
+            ASSERTIVENESS_LEVELS,
             "companion.assertiveness",
             issues,
         ),

@@ -49,7 +49,7 @@ impl BubbleState {
             }
         }
         self.hovered
-            .retain(|id| self.entries.iter().any(|entry| &entry.record.id == id));
+            .retain(|id, _| self.entries.iter().any(|entry| &entry.record.id == id));
         changed
     }
 

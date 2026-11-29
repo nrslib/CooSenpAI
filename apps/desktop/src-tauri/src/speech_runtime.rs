@@ -13,13 +13,24 @@ impl SpeechController {
         original: &str,
     ) {
         let presentation = present_speech_error(state, kind, original);
-        self.fail(state, generation, presentation.message).await;
+        self.fail_with_kind(
+            state,
+            generation,
+            kind.unwrap_or("runtime"),
+            original,
+            presentation.message,
+        )
+        .await;
     }
 
     pub(super) async fn complete_cancel_owner(&self, state: &DesktopState, generation: u64) {
         if !self.lifecycle().is_cancelling(generation) {
             return;
         }
+        self.session_diagnostics
+            .lock()
+            .expect("speech diagnostics")
+            .end(state.logger.as_ref(), generation, true);
         self.reset_view(state, generation).await;
         if self.lifecycle().complete_cancel(generation) {
             self.cancel_completed.notify_waiters();

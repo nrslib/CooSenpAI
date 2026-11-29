@@ -70,7 +70,10 @@ impl BubbleViewInput {
 
 #[derive(Debug)]
 pub(crate) enum BubbleViewEvent {
-    Input(BubbleViewInput),
+    Input {
+        window: String,
+        input: BubbleViewInput,
+    },
     Completed {
         token: u64,
         id: String,

@@ -33,6 +33,7 @@ pub(crate) struct BubblePresenter {
     typing_epoch: u64,
     typing: Option<(String, usize, usize)>,
     edge_recall: crate::bubble_edge_recall::EdgeRecallDebounce,
+    edge_recall_display: Option<String>,
     onboarding_disables_edge_recall: bool,
     conversation_generation: u64,
     main_focused: bool,
@@ -94,6 +95,7 @@ impl BubblePresenter {
 
     fn reset_edge_recall(&mut self) {
         self.edge_recall = crate::bubble_edge_recall::EdgeRecallDebounce::default();
+        self.edge_recall_display = None;
     }
 
     pub(crate) async fn handle_input(
@@ -180,8 +182,8 @@ impl BubblePresenter {
             UiEvent::BubbleView(event) => {
                 use crate::bubble_controls_presenter::{BubbleControlAction, BubbleViewEvent};
                 let mut ignored = None;
-                let actions = match event {
-                    BubbleViewEvent::Input(input) => {
+                let (window, actions) = match event {
+                    BubbleViewEvent::Input { window, input } => {
                         let label = input.label();
                         let actions = self.controls.input(input, Instant::now());
                         if actions.is_empty() {
@@ -190,11 +192,13 @@ impl BubblePresenter {
                                 self.controls.ignored_reason
                             )));
                         }
-                        actions
+                        (window, actions)
                     }
                     BubbleViewEvent::Completed { token, id, result } => {
                         self.controls.complete(token, &id, result);
-                        Vec::new()
+                        return Handling::Handled(vec![UiEffect::BubbleControls(Box::new(
+                            self.controls.view.clone(),
+                        ))]);
                     }
                 };
                 let mut effects = vec![UiEffect::BubbleControls(Box::new(
@@ -203,6 +207,9 @@ impl BubblePresenter {
                 effects.extend(ignored);
                 for action in actions {
                     match action {
+                        BubbleControlAction::Focus if window != "bubble" => {
+                            effects.push(UiEffect::BubbleFocusWindow(window.clone()))
+                        }
                         BubbleControlAction::Focus => effects.push(UiEffect::View {
                             view: PresenterId::Bubble,
                             command: ViewCommand::Front,
@@ -324,10 +331,28 @@ impl BubblePresenter {
             }
             UiEvent::BubbleEdgePoll {
                 at_edge,
+                edge_display,
                 config_revision,
             } => {
-                self.handle_edge_poll(at_edge, config_revision, main_focused)
+                self.handle_edge_poll(at_edge, edge_display, config_revision, main_focused)
                     .await
+            }
+            UiEvent::BubbleDisplaysChanged => {
+                if self.config.bubble.display == "all" {
+                    self.reset_edge_recall();
+                }
+                if self.display == "all"
+                    && self.presentation.state() == crate::presentation::PresentationState::Shown
+                {
+                    if let Some(snapshot) = self.snapshot.clone() {
+                        return self.render(snapshot, self.display.clone(), true);
+                    }
+                }
+                Handling::Handled(Vec::new())
+            }
+            UiEvent::BubbleWindowRemoved(window) => {
+                self.model.lock().await.clear_window_hover(&window);
+                Handling::Handled(self.schedule_expiry().await)
             }
             UiEvent::BubbleEdgeRecallReset => {
                 self.reset_edge_recall();
@@ -427,8 +452,12 @@ impl BubblePresenter {
                         BubbleMutation::SetInteraction { id, interaction } => {
                             model.set_interaction(&id, interaction.map(|value| *value))
                         }
-                        BubbleMutation::Hover { id, hovering } => {
-                            model.set_hover(&id, hovering);
+                        BubbleMutation::Hover {
+                            window,
+                            id,
+                            hovering,
+                        } => {
+                            model.set_hover(window, &id, hovering);
                             false
                         }
                     };
@@ -664,23 +693,35 @@ impl BubblePresenter {
                     Err(error) => Handling::Handled(vec![UiEffect::Fail(error.to_string())]),
                 }
             }
-            UiEvent::BubbleRendererReady { attempt } => {
+            UiEvent::BubbleRendererReady { window, attempt } => {
+                let mut effects = Vec::new();
+                let primary_renderer = window == "bubble";
+                if !primary_renderer {
+                    effects.push(UiEffect::BubbleRendererMounted(window));
+                    if self.display != "all"
+                        || self.presentation.state()
+                            != crate::presentation::PresentationState::Shown
+                    {
+                        return Handling::Handled(effects);
+                    }
+                }
                 self.observe_conversation_generation().await;
                 let (snapshot, display) = self.snapshot().await;
                 let setup = snapshot
                     .records
                     .iter()
                     .any(|record| record.message_kind == "setup");
-                let log = UiEffect::Log(crate::e2e_logs::renderer_ready(
-                    attempt,
-                    snapshot.generation,
-                    snapshot.records.len(),
-                    setup,
-                ));
-                let Handling::Handled(mut effects) = self.update(snapshot, display) else {
+                let generation = snapshot.generation;
+                let count = snapshot.records.len();
+                let Handling::Handled(render) = self.update(snapshot, display) else {
                     unreachable!()
                 };
-                effects.push(log);
+                effects.extend(render);
+                if primary_renderer {
+                    effects.push(UiEffect::Log(crate::e2e_logs::renderer_ready(
+                        attempt, generation, count, setup,
+                    )));
+                }
                 effects.extend(self.schedule_expiry().await);
                 Handling::Handled(effects)
             }
@@ -798,6 +839,7 @@ impl BubblePresenter {
     async fn handle_edge_poll(
         &mut self,
         at_edge: bool,
+        edge_display: Option<String>,
         config_revision: u64,
         main_focused: bool,
     ) -> Handling {
@@ -814,6 +856,10 @@ impl BubblePresenter {
             return Handling::Handled(Vec::new());
         }
 
+        if self.edge_recall_display != edge_display {
+            self.reset_edge_recall();
+            self.edge_recall_display = edge_display;
+        }
         let now = Instant::now();
         let (next, recalled) =
             crate::bubble_edge_recall::observe_edge(self.edge_recall, at_edge, now);
@@ -895,7 +941,7 @@ impl BubblePresenter {
             self.display = display;
             return Handling::Handled(Vec::new());
         }
-        self.render(snapshot, display)
+        self.render(snapshot, display, false)
     }
 
     async fn snapshot(&self) -> (Arc<super::BubbleSnapshot>, String) {

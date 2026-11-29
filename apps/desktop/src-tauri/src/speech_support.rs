@@ -117,6 +117,7 @@ pub(crate) fn localize_speech_error_for_locale(
         Some("permission-speech") => (TextKey::SpeechRecognitionDenied, false),
         Some("locale-unavailable") => (TextKey::SpeechLocaleUnavailable, false),
         Some("on-device-unsupported") => (TextKey::SpeechOnDeviceUnsupported, false),
+        Some("input-device-stopped") => (TextKey::SpeechInputStopped, false),
         Some("input-device") => (TextKey::SpeechInputDeviceUnavailable, false),
         Some("input-device-list") => (TextKey::SpeechInputDeviceListFailed, true),
         Some("key-state") => (TextKey::SpeechKeyStateFailed, true),

@@ -1232,7 +1232,7 @@ pub fn bubble_display_uuid(value: &str) -> Option<&str> {
 }
 
 pub fn is_valid_bubble_display(value: &str) -> bool {
-    matches!(value, "main" | "cursor" | "front") || bubble_display_uuid(value).is_some()
+    matches!(value, "main" | "cursor" | "front" | "all") || bubble_display_uuid(value).is_some()
 }
 
 pub fn is_valid_avatar_path(value: &str) -> bool {

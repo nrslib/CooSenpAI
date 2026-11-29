@@ -33,12 +33,19 @@ final class SpeechRecognitionSession: @unchecked Sendable {
     static let cancellationTimeout: TimeInterval = 30
 
     private enum Phase { case preparing, recording, finishing, closing, closed }
+    private enum RecordingEnd {
+        case finish, cancel, completed, cancelled, checkInput
+        case failed(String, String)
+        case automatic(String)
+    }
 
     private let audio: SpeechAudioQueue
     private let analysis: SpeechAnalysis
     private let scheduler: SpeechDeadlineScheduler
     private let startRecording: () -> Void
     private let stopRecording: () -> Void
+    private let recordingInputFailure: () -> String?
+    private let onAutomaticStop: (String) -> Void
     private let emit: (SpeechOutput) -> Void
     private let diagnostic: (String) -> Void
     private let queue: DispatchQueue
@@ -50,6 +57,7 @@ final class SpeechRecognitionSession: @unchecked Sendable {
     private var inputEnded = false
     private var appendedFrames: AVAudioFramePosition = 0
     private var previousPartial: String?
+    private var automaticStop: (kind: String, text: String)?
 
     init(
         locale: Locale,
@@ -59,6 +67,8 @@ final class SpeechRecognitionSession: @unchecked Sendable {
         queue: DispatchQueue,
         startRecording: @escaping () -> Void,
         stopRecording: @escaping () -> Void,
+        recordingInputFailure: @escaping () -> String?,
+        onAutomaticStop: @escaping (String) -> Void,
         emit: @escaping (SpeechOutput) -> Void,
         diagnostic: @escaping (String) -> Void
     ) {
@@ -69,6 +79,8 @@ final class SpeechRecognitionSession: @unchecked Sendable {
         self.queue = queue
         self.startRecording = startRecording
         self.stopRecording = stopRecording
+        self.recordingInputFailure = recordingInputFailure
+        self.onAutomaticStop = onAutomaticStop
         self.emit = emit
         self.diagnostic = diagnostic
         queue.setSpecific(key: queueKey, value: ())
@@ -76,7 +88,7 @@ final class SpeechRecognitionSession: @unchecked Sendable {
 
     func start(finishRequested: Bool = false) {
         performSynchronously {
-            if finishRequested { self.finishOnQueue() }
+            if finishRequested { self.endRecordingOnQueue(.finish) }
             self.analysis.start { [weak self] event in self?.receive(event) }
         }
     }
@@ -96,7 +108,7 @@ final class SpeechRecognitionSession: @unchecked Sendable {
     private func audioAvailableOnQueue() {
         guard phase == .recording || phase == .finishing, !inputEnded else { return }
         if let failure = audio.failure {
-            failOnQueue("audio", failure)
+            endRecordingOnQueue(.failed("audio", failure))
             return
         }
         do {
@@ -110,7 +122,7 @@ final class SpeechRecognitionSession: @unchecked Sendable {
                 analysis.finish()
             }
         } catch {
-            failOnQueue("audio", "音声を認識用フォーマットへ変換・転送できませんでした")
+            endRecordingOnQueue(.failed("audio", "音声を認識用フォーマットへ変換・転送できませんでした"))
         }
     }
 
@@ -135,7 +147,7 @@ final class SpeechRecognitionSession: @unchecked Sendable {
                 mergeWordTimings(result)
                 publishPartial(transcript.text)
             } catch {
-                failOnQueue("recognition", "音声認識が不正な区間の結果を返しました")
+                endRecordingOnQueue(.failed("recognition", "音声認識が不正な区間の結果を返しました"))
             }
         case let .finalizedThrough(time):
             guard phase == .recording || phase == .finishing else { return }
@@ -143,11 +155,42 @@ final class SpeechRecognitionSession: @unchecked Sendable {
                 try transcript.finalize(through: time)
                 diagnostic("event=analysis-finalized-through audioTime=\(time.seconds)")
             } catch {
-                failOnQueue("recognition", "音声認識が不正な確定時刻を返しました")
+                endRecordingOnQueue(.failed("recognition", "音声認識が不正な確定時刻を返しました"))
             }
+        case .completed:
+            endRecordingOnQueue(.completed)
+        case let .failed(failure):
+            endRecordingOnQueue(.failed(failure.kind, failure.message))
+        case .cancelled:
+            endRecordingOnQueue(.cancelled)
+        }
+    }
+
+    private func endRecordingOnQueue(_ ending: RecordingEnd) {
+        guard phase != .closed else { return }
+        // 終了の入口や通知順序によらず、録音を止める前の同じ入力状態で判断する。
+        if phase == .recording {
+            let failure = recordingInputFailure()
+            if case .cancel = ending {
+                cancelOnQueue()
+                return
+            }
+            if let failure { beginAutomaticStop(reason: failure) }
+        }
+        guard phase != .closed else { return }
+        switch ending {
+        case .finish: finishOnQueue()
+        case .cancel: cancelOnQueue()
+        case .automatic(let reason):
+            if phase == .recording { beginAutomaticStop(reason: reason) }
+        case .checkInput: break
         case .completed:
             guard phase == .finishing else {
                 if phase != .closing { failOnQueue("recognition", "音声認識が入力終了前に停止しました") }
+                return
+            }
+            if automaticStop != nil {
+                completeAutomaticStop()
                 return
             }
             guard !transcript.hasUnfinalizedText else {
@@ -155,8 +198,8 @@ final class SpeechRecognitionSession: @unchecked Sendable {
                 return
             }
             complete(transcript.finalizedText)
-        case let .failed(failure):
-            if phase != .closing { failOnQueue(failure.kind, failure.message) }
+        case let .failed(kind, message):
+            if phase != .closing { failOnQueue(kind, message) }
         case .cancelled:
             if phase != .closing { failOnQueue("recognition", "音声認識が予期せず取り消されました") }
             closeOnQueue()
@@ -194,8 +237,37 @@ final class SpeechRecognitionSession: @unchecked Sendable {
         closeOnQueue()
     }
 
+    func stopAutomatically(reason: String) {
+        performSynchronously { endRecordingOnQueue(.automatic(reason)) }
+    }
+
+    func checkRecordingInput() {
+        performSynchronously { endRecordingOnQueue(.checkInput) }
+    }
+
+    private func beginAutomaticStop(reason: String) {
+        automaticStop = (SpeechRecordingGuard.stopKind(reason: reason), transcript.text)
+        onAutomaticStop(reason)
+        finishOnQueue()
+    }
+
+    private func completeAutomaticStop() {
+        guard phase == .finishing, let stop = automaticStop else { return }
+        let kind = stop.kind
+        let text = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? stop.text : transcript.text
+        phase = .closing
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            emit(.error(kind: kind == "recording-limit" ? "no-speech" : "input-device-stopped",
+                        message: kind == "recording-limit" ? "音声を認識できませんでした" : "マイクが切り替わったか応答しなくなったため、録音を止めました"))
+        } else {
+            emit(.final(text, words: wordTimeline))
+        }
+        analysis.cancel()
+        closeOnQueue()
+    }
+
     func finish() {
-        performSynchronously { finishOnQueue() }
+        performSynchronously { endRecordingOnQueue(.finish) }
     }
 
     private func finishOnQueue() {
@@ -208,6 +280,10 @@ final class SpeechRecognitionSession: @unchecked Sendable {
             guard let self else { return }
             self.performSynchronously {
                 guard self.phase == .finishing || self.phase == .closing else { return }
+                if self.phase == .finishing, self.automaticStop != nil {
+                    self.completeAutomaticStop()
+                    return
+                }
                 if self.phase == .finishing {
                     self.phase = .closing
                     self.diagnostic("event=analysis-final-timeout")
@@ -221,7 +297,7 @@ final class SpeechRecognitionSession: @unchecked Sendable {
     }
 
     func cancel() {
-        performSynchronously { cancelOnQueue() }
+        performSynchronously { endRecordingOnQueue(.cancel) }
     }
 
     private func cancelOnQueue() {
@@ -230,11 +306,15 @@ final class SpeechRecognitionSession: @unchecked Sendable {
     }
 
     func fail(_ kind: String, _ message: String) {
-        performSynchronously { failOnQueue(kind, message) }
+        performSynchronously { endRecordingOnQueue(.failed(kind, message)) }
     }
 
     private func failOnQueue(_ kind: String, _ message: String) {
         guard phase == .preparing || phase == .recording || phase == .finishing else { return }
+        if phase == .finishing, automaticStop != nil {
+            completeAutomaticStop()
+            return
+        }
         beginCloseOnQueue(error: .error(kind: kind, message: message))
     }
 
@@ -267,5 +347,110 @@ final class SpeechRecognitionSession: @unchecked Sendable {
         } else {
             queue.sync(execute: action)
         }
+    }
+}
+
+// タイマーと停止判断は録音を所有する helper だけが持つ。tap は到着時刻だけを更新する。
+final class SpeechRecordingGuard: @unchecked Sendable {
+    static let bufferTimeout: TimeInterval = 3
+    static let toggleLimit: TimeInterval = 300
+    private let scheduler: SpeechDeadlineScheduler
+    private let now: () -> TimeInterval
+    private let inputFailure: () -> String?
+    private let stopRecording: (String) -> Void
+    private let lock = NSLock()
+    private var lastBuffer: TimeInterval = 0
+    private var configurationChanged = false
+    private var checkDeadline: SpeechDeadline?
+    private var limitDeadline: SpeechDeadline?
+    private var active = false
+
+    init(scheduler: SpeechDeadlineScheduler, now: @escaping () -> TimeInterval,
+         inputFailure: @escaping () -> String?, stopRecording: @escaping (String) -> Void) {
+        self.scheduler = scheduler
+        self.now = now
+        self.inputFailure = inputFailure
+        self.stopRecording = stopRecording
+    }
+
+    static func baselineInputDevice(followsDefault: Bool, selectedDevice: UInt32?, defaultDevice: UInt32?) -> UInt32? {
+        followsDefault ? defaultDevice : selectedDevice
+    }
+
+    static func inputFailure(followsDefault: Bool, selectedDevice: UInt32?, defaultDevice: UInt32?,
+                             isAlive: Bool, engineRunning: Bool) -> String? {
+        if followsDefault, defaultDevice != selectedDevice { return "default-input-changed" }
+        if selectedDevice == nil || !isAlive { return "input-device-lost" }
+        if !engineRunning { return "engine-stopped" }
+        return nil
+    }
+
+    static func stopKind(reason: String) -> String {
+        switch reason {
+        case "recording-limit": return "recording-limit"
+        case "engine-stopped", "buffer-timeout": return "recording-stopped"
+        default: return "input-device-stopped"
+        }
+    }
+
+    func start(toggle: Bool) {
+        active = true
+        bufferArrived()
+        scheduleCheck()
+        if toggle {
+            limitDeadline = scheduler.schedule(after: Self.toggleLimit) { [weak self] in
+                self?.stop(reason: "recording-limit")
+            }
+        }
+    }
+
+    func bufferArrived() {
+        lock.lock()
+        lastBuffer = now()
+        lock.unlock()
+    }
+
+    private func scheduleCheck() {
+        checkDeadline = scheduler.schedule(after: 0.25) { [weak self] in
+            guard let self, self.active else { return }
+            if let reason = self.failureReason() {
+                self.stop(reason: reason)
+            } else {
+                self.scheduleCheck()
+            }
+        }
+    }
+
+    func noteConfigurationChange() {
+        lock.lock()
+        configurationChanged = true
+        lock.unlock()
+    }
+
+    func failureReason() -> String? {
+        guard active else { return nil }
+        lock.lock()
+        let changed = configurationChanged
+        let elapsed = now() - lastBuffer
+        lock.unlock()
+        if changed { return "configuration-change" }
+        if let reason = inputFailure() { return reason }
+        if elapsed >= Self.bufferTimeout { return "buffer-timeout" }
+        return nil
+    }
+
+    func stop(reason: String) {
+        guard active else { return }
+        let reason = failureReason() ?? reason
+        cancel()
+        stopRecording(reason)
+    }
+
+    func cancel() {
+        active = false
+        checkDeadline?.cancel()
+        limitDeadline?.cancel()
+        checkDeadline = nil
+        limitDeadline = nil
     }
 }

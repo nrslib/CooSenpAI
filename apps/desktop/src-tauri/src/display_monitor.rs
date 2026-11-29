@@ -57,6 +57,10 @@ pub(crate) fn start(state: Arc<DesktopState>) {
                 change = receiver.recv() => {
                     if change.is_none() { break; }
                     refresh(&state).await;
+                    state.ui.input(
+                        crate::ui_events::UiView::Application,
+                        crate::ui_events::UiEvent::BubbleDisplaysChanged,
+                    );
                 }
             }
         }

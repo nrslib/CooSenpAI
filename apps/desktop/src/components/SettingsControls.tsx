@@ -136,11 +136,12 @@ export function ProactiveFastModeInput({ value, disabled, update }: {
   </SettingsSearchItem>;
 }
 
-export function SelectInput({ label, path, value, options, disabled = false, update }: {
+export function SelectInput<T extends string>({ label, path, value, options, optionLabels, disabled = false, update }: {
   readonly label: string;
   readonly path?: string;
   readonly value: string;
-  readonly options: readonly string[];
+  readonly options: readonly T[];
+  readonly optionLabels?: Readonly<Partial<Record<T, string>>>;
   readonly disabled?: boolean;
   readonly update: (value: string) => void;
 }): ReactElement | null {
@@ -154,7 +155,7 @@ export function SelectInput({ label, path, value, options, disabled = false, upd
       <span>{label}{defaultValue === undefined ? "" : t("settings.controls.defaultValue", { value: defaultValue })}</span>
       {helpDescription === undefined ? null : <small>{helpDescription}</small>}
       <select id={path === undefined ? undefined : inputId(path)} value={value} disabled={disabled} onChange={(event) => update(event.target.value)}>
-        {options.map((option) => <option key={option}>{option}</option>)}
+        {options.map((option) => <option key={option} value={option}>{optionLabels?.[option] ?? option}</option>)}
       </select>
     </label>
   </SettingsSearchItem>;

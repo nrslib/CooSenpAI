@@ -2,22 +2,30 @@ use async_trait::async_trait;
 use coosenpai_core::interactive_process::{
     InteractiveProcess, InteractiveProcessEvent, InteractiveProcessRequest,
 };
-use coosenpai_core::ports::{PortError, SpeechCommand, SpeechEvent, SpeechPort, SpeechSession};
+use coosenpai_core::ports::{
+    PortError, RuntimeLogger, SpeechCommand, SpeechEvent, SpeechPort, SpeechSession,
+};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MacSpeech {
     helper: PathBuf,
     debug_dump_wav: Option<PathBuf>,
+    logger: Option<std::sync::Arc<dyn RuntimeLogger>>,
 }
 
 impl MacSpeech {
+    pub fn with_logger(mut self, logger: std::sync::Arc<dyn RuntimeLogger>) -> Self {
+        self.logger = Some(logger);
+        self
+    }
     pub fn new(helper: PathBuf, debug_dump_wav: Option<PathBuf>) -> Self {
         Self {
             helper,
             debug_dump_wav,
+            logger: None,
         }
     }
 }
@@ -28,6 +36,7 @@ impl SpeechPort for MacSpeech {
         &self,
         locale: &str,
         input_device: &str,
+        mode: &str,
         cancellation: CancellationToken,
     ) -> Result<SpeechSession, PortError> {
         let mut args = vec![
@@ -35,6 +44,8 @@ impl SpeechPort for MacSpeech {
             locale.to_owned(),
             "--input-device".to_owned(),
             input_device.to_owned(),
+            "--mode".to_owned(),
+            mode.to_owned(),
         ];
         if let Some(path) = &self.debug_dump_wav {
             let path_text = path
@@ -70,6 +81,7 @@ impl SpeechPort for MacSpeech {
             process,
             command_rx,
             event_tx,
+            self.logger.clone(),
         ));
         Ok(SpeechSession::from_channels(command_tx, event_rx))
     }
@@ -79,6 +91,7 @@ async fn run_session(
     mut process: InteractiveProcess,
     mut commands: mpsc::Receiver<SpeechCommand>,
     events: mpsc::Sender<Result<SpeechEvent, PortError>>,
+    logger: Option<std::sync::Arc<dyn RuntimeLogger>>,
 ) {
     let control = process.control();
     let mut terminal_event_seen = false;
@@ -90,18 +103,18 @@ async fn run_session(
                 Some(SpeechCommand::Finish) => {
                     if let Err(error) = control.write_line(br#"{"op":"finish"}"#.to_vec()).await {
                         let _ = events.send(Err(process_error(error))).await;
-                        let _ = cancel_and_reap(&mut process, &control).await;
+                        let _ = cancel_and_reap(&mut process, &control, logger.as_deref()).await;
                         return;
                     }
                 }
                 Some(SpeechCommand::Cancel { completed }) => {
-                    let result = cancel_and_reap(&mut process, &control).await;
+                    let result = cancel_and_reap(&mut process, &control, logger.as_deref()).await;
                     let _ = events.send(Ok(SpeechEvent::Closed)).await;
                     let _ = completed.send(result);
                     return;
                 }
                 None => {
-                    let _ = cancel_and_reap(&mut process, &control).await;
+                    let _ = cancel_and_reap(&mut process, &control, logger.as_deref()).await;
                     return;
                 }
             },
@@ -132,7 +145,7 @@ async fn run_session(
                                 continue;
                             }
                             if !sent {
-                                let _ = cancel_and_reap(&mut process, &control).await;
+                                let _ = cancel_and_reap(&mut process, &control, logger.as_deref()).await;
                                 return;
                             }
                         }
@@ -140,18 +153,22 @@ async fn run_session(
                             let _ = events.send(Err(PortError::Unavailable(
                                 "音声認識 helper が不正な応答を返しました".to_owned(),
                             ))).await;
-                            let _ = cancel_and_reap(&mut process, &control).await;
+                            let _ = cancel_and_reap(&mut process, &control, logger.as_deref()).await;
                             return;
                         }
                     }
                 }
-                Some(Ok(InteractiveProcessEvent::StderrLine(_))) => {}
+                Some(Ok(InteractiveProcessEvent::StderrLine(line))) => {
+                    if let Some(logger) = &logger { log_speech_stderr(logger.as_ref(), &line); }
+                }
                 Some(Ok(InteractiveProcessEvent::Exited { status, stderr })) => {
                     if !protocol_closed {
                         if status == Some(0) {
                             let _ = events.send(Ok(SpeechEvent::Closed)).await;
                         } else {
                             let detail = String::from_utf8_lossy(&stderr);
+                            let detail = detail.lines().filter_map(speech_stderr_diagnostic)
+                                .collect::<Vec<_>>().join("\n");
                             let detail = detail.trim().chars().take(300).collect::<String>();
                             let message = if detail.is_empty() {
                                 "音声認識 helper が異常終了しました".to_owned()
@@ -165,7 +182,7 @@ async fn run_session(
                 }
                 Some(Err(error)) => {
                     let _ = events.send(Err(process_error(error))).await;
-                    let _ = cancel_and_reap(&mut process, &control).await;
+                    let _ = cancel_and_reap(&mut process, &control, logger.as_deref()).await;
                     return;
                 }
                 None => return,
@@ -177,6 +194,7 @@ async fn run_session(
 async fn cancel_and_reap(
     process: &mut InteractiveProcess,
     control: &coosenpai_core::interactive_process::InteractiveProcessControl,
+    logger: Option<&dyn RuntimeLogger>,
 ) -> Result<(), PortError> {
     let _ = control.write_line(br#"{"op":"cancel"}"#.to_vec()).await;
     let mut wait_error = control.terminate(false).await.err().map(process_error);
@@ -186,7 +204,11 @@ async fn cancel_and_reap(
                 return wait_error.map_or(Ok(()), Err);
             }
             Ok(InteractiveProcessEvent::StdoutLine(_)) => {}
-            Ok(InteractiveProcessEvent::StderrLine(_)) => {}
+            Ok(InteractiveProcessEvent::StderrLine(line)) => {
+                if let Some(logger) = logger {
+                    log_speech_stderr(logger, &line);
+                }
+            }
             Err(error) => {
                 if wait_error.is_none() {
                     wait_error = Some(process_error(error));
@@ -201,4 +223,22 @@ async fn cancel_and_reap(
 
 fn process_error(error: impl std::fmt::Display) -> PortError {
     PortError::Unavailable(format!("音声認識 helper の実行に失敗しました: {error}"))
+}
+
+fn log_speech_stderr(logger: &dyn RuntimeLogger, line: &[u8]) {
+    let message = String::from_utf8_lossy(line);
+    if let Some(message) = speech_stderr_diagnostic(&message) {
+        let _ = logger.write(
+            "INFO",
+            &format!(
+                "speech-helper: {}",
+                message.trim_start_matches("speech ").trim()
+            ),
+        );
+    }
+}
+
+fn speech_stderr_diagnostic(line: &str) -> Option<&str> {
+    // WAV 診断の debug-recognition は本文を含むため、通常ログと異常終了の両方から除外する。
+    line.starts_with("speech event=").then_some(line)
 }

@@ -18,6 +18,7 @@ export function bubbleDisplayOptions(snapshot: AppSnapshot, selected: BubbleDisp
     { value: "main", label: t(locale, "settings.notifications.mainScreen") },
     { value: "cursor", label: t(locale, "settings.notifications.cursorScreen") },
     { value: "front", label: t(locale, "settings.notifications.frontScreen") },
+    { value: "all", label: t(locale, "settings.notifications.allScreens") },
   ];
   const nameCounts = new Map<string, number>();
   for (const display of snapshot.displays.items) {

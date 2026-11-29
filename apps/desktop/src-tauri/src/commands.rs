@@ -7,6 +7,7 @@ use crate::snapshot::AppSnapshot;
 use crate::state::{ConfigCommitError, DesktopState};
 use crate::ui_commands::UserCommand;
 use crate::ui_events::{UiEvent, UiView};
+use coosenpai_core::companion_assertiveness::ASSERTIVENESS_LEVELS;
 use coosenpai_core::config::{Config, ConfigError, ConfigValidationIssue};
 use coosenpai_core::locale::{localize_error_message, text, Locale, TextKey};
 use coosenpai_core::memory::{DailySummary, FactCandidate, FactRecord, FactUpdate, WeeklySummary};
@@ -54,6 +55,14 @@ pub struct ChatPayload {
 #[serde(deny_unknown_fields)]
 pub struct AssertivenessPayload {
     value: String,
+}
+
+impl AssertivenessPayload {
+    fn into_valid_value(self) -> Option<String> {
+        ASSERTIVENESS_LEVELS
+            .contains(&self.value.as_str())
+            .then_some(self.value)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,7 +160,7 @@ pub(super) enum CommandOrigin {
 pub(crate) fn authorize(label: &str, required: CommandOrigin) -> Result<(), String> {
     let actual = match label {
         "main" => CommandOrigin::Main,
-        "bubble" => CommandOrigin::Bubble,
+        label if crate::window_bubble::is_bubble_window(label) => CommandOrigin::Bubble,
         "capture-popup" => CommandOrigin::CapturePopup,
         "speech-popup" => CommandOrigin::SpeechPopup,
         "model-popup" => CommandOrigin::ModelPopup,
@@ -196,7 +205,7 @@ pub(super) fn main_or_bubble_source(window: &WebviewWindow) -> Result<CommandSou
 pub(super) fn main_or_bubble_source_for_label(label: &str) -> Result<CommandSource, String> {
     match label {
         "main" => Ok(CommandSource::IpcMain),
-        "bubble" => Ok(CommandSource::IpcBubble),
+        label if crate::window_bubble::is_bubble_window(label) => Ok(CommandSource::IpcBubble),
         _ => Err(text(TextKey::CommandWindowNotAllowed, Locale::Ja).to_owned()),
     }
 }
@@ -682,13 +691,12 @@ pub async fn companion_assertiveness_set(
     payload: AssertivenessPayload,
 ) -> TauriIpcResult<Config> {
     authorize_window(&window, CommandOrigin::Main)?;
-    if !matches!(payload.value.as_str(), "low" | "normal" | "high") {
+    let Some(value) = payload.into_valid_value() else {
         return Ok(IpcResult::failure(text(
             TextKey::AssertivenessInvalid,
             Locale::from_config(&state.runtime_config().ui.language),
         )));
-    }
-    let value = payload.value;
+    };
     let state = state.inner().clone();
     let handler_state = state.clone();
     let result = dispatch_result(
@@ -990,7 +998,13 @@ pub async fn bubble_hover(
         &payload.id,
         Locale::from_config(&state.runtime_config().ui.language),
     )?;
-    bubbles::set_hover(state.inner().clone(), &payload.id, payload.hovering).await;
+    bubbles::set_hover(
+        state.inner().clone(),
+        window.label(),
+        &payload.id,
+        payload.hovering,
+    )
+    .await;
     Ok(IpcResult::success(()))
 }
 
@@ -1023,7 +1037,7 @@ pub async fn bubble_passthrough(
     authorize_window(&window, CommandOrigin::Bubble)?;
     state.ui.input(
         crate::ui_events::UiView::Bubble,
-        crate::ui_events::UiEvent::PointerPassthrough,
+        crate::ui_events::UiEvent::PointerPassthrough(window.label().to_owned()),
     );
     Ok(IpcResult::success(()))
 }
@@ -1043,7 +1057,10 @@ pub async fn bubble_resize(
     }
     state.ui.input(
         crate::ui_events::UiView::Bubble,
-        crate::ui_events::UiEvent::BubbleResize(payload.height),
+        crate::ui_events::UiEvent::BubbleResize {
+            window: window.label().to_owned(),
+            height: payload.height,
+        },
     );
     Ok(IpcResult::success(()))
 }

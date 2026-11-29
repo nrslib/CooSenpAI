@@ -6,6 +6,7 @@ use tauri::{AppHandle, Manager};
 
 struct TrackingIvars {
     app: AppHandle,
+    label: String,
 }
 
 define_class!(
@@ -55,7 +56,7 @@ impl TrackingOwner {
     fn emit(&self, position: serde_json::Value) {
         if let Err(error) = crate::webview_event::emit_to(
             &self.ivars().app,
-            "bubble",
+            &self.ivars().label,
             "coosenpai:bubble:pointer-position",
             &position,
         ) {
@@ -85,6 +86,7 @@ pub(super) fn configure(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     let owner = unsafe {
         let owner = TrackingOwner::alloc().set_ivars(TrackingIvars {
             app: window.app_handle().clone(),
+            label: window.label().to_owned(),
         });
         let owner: objc2::rc::Retained<TrackingOwner> = msg_send![super(owner), init];
         owner

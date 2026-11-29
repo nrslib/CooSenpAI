@@ -63,6 +63,7 @@ impl<P: UiPort> UiPort for DesktopUiPort<P> {
 pub(crate) struct NativeUiPort {
     state: Arc<DesktopState>,
     capture: crate::capture::port::DesktopCapturePort,
+    bubble_windows: crate::window_bubble::BubbleWindows,
 }
 
 impl NativeUiPort {
@@ -72,6 +73,7 @@ impl NativeUiPort {
     ) -> Self {
         Self {
             capture: crate::capture::port::DesktopCapturePort::new(state.clone(), popup),
+            bubble_windows: crate::window_bubble::BubbleWindows::default(),
             state,
         }
     }
@@ -297,13 +299,10 @@ impl UiPort for NativeUiPort {
                 &view,
             )
             .map_err(|e| e.to_string())?,
-            UiEffect::BubbleControls(view) => crate::webview_event::emit_to(
-                &state.app,
-                "bubble",
-                "coosenpai:bubble:controls",
-                &view,
-            )
-            .map_err(|e| e.to_string())?,
+            UiEffect::BubbleControls(view) => self
+                .bubble_windows
+                .emit(&state.app, "coosenpai:bubble:controls", &view)
+                .map_err(|e| e.to_string())?,
             UiEffect::ModelPickerRender(view) => crate::webview_event::emit_to(
                 &state.app,
                 "model-popup",
@@ -378,58 +377,58 @@ impl UiPort for NativeUiPort {
                     .store(focused, std::sync::atomic::Ordering::Release);
             }
             UiEffect::BubbleFocused(focused) => state.set_bubble_focused(focused),
-            UiEffect::Pointer(enabled) => state
-                .app
-                .get_webview_window("bubble")
-                .ok_or("吹き出しがありません")?
-                .set_ignore_cursor_events(!enabled)
+            UiEffect::BubbleRendererMounted(label) => self.bubble_windows.renderer_ready(&label),
+            UiEffect::BubbleFocusWindow(label) => {
+                if let Some(window) = self
+                    .bubble_windows
+                    .window(&state.app, &label)
+                    .map_err(|error| error.to_string())?
+                {
+                    self.focus_bubble(window).await?;
+                }
+            }
+            UiEffect::Pointer(enabled, window) => self
+                .bubble_windows
+                .set_pointer(&state.app, enabled, window.as_deref())
                 .map_err(|error| error.to_string())?,
-            UiEffect::BubbleTyping { id, revealed } => crate::webview_event::emit_to(
-                &state.app,
-                "bubble",
-                "coosenpai:bubble:typing",
-                &serde_json::json!({"id": id, "revealed": revealed}),
-            )
-            .map_err(|error| error.to_string())?,
+            UiEffect::BubbleTyping { id, revealed } => self
+                .bubble_windows
+                .emit(
+                    &state.app,
+                    "coosenpai:bubble:typing",
+                    &serde_json::json!({"id": id, "revealed": revealed}),
+                )
+                .map_err(|error| error.to_string())?,
             UiEffect::BubbleRender {
                 snapshot,
                 display,
                 layout,
                 reply_anchor,
-            } => {
-                let window = state
-                    .app
-                    .get_webview_window("bubble")
-                    .ok_or("吹き出しがありません")?;
-                if layout {
-                    crate::window_bubble::update_layout(
-                        &window,
-                        &snapshot.position,
-                        &display,
-                        reply_anchor,
-                    )
-                    .map_err(|error| error.to_string())?;
-                }
-                crate::webview_event::emit_to(
-                    &state.app,
-                    "bubble",
-                    "coosenpai:bubble:show",
-                    snapshot.as_ref(),
-                )
-                .map_err(|error| error.to_string())?;
-            }
+            } => self
+                .bubble_windows
+                .render(&state.app, snapshot, display, layout, reply_anchor)
+                .map_err(|error| error.to_string())?,
             UiEffect::BubbleResize {
+                window,
                 height,
                 position,
                 display,
                 reply_anchor,
             } => {
-                let window = state
-                    .app
-                    .get_webview_window("bubble")
-                    .ok_or("吹き出しがありません")?;
-                crate::window_bubble::resize(&window, height, &position, &display, reply_anchor)
+                if let Some(window) = self
+                    .bubble_windows
+                    .window(&state.app, &window)
+                    .map_err(|error| error.to_string())?
+                {
+                    crate::window_bubble::resize(
+                        &window,
+                        height,
+                        &position,
+                        &display,
+                        reply_anchor,
+                    )
                     .map_err(|error| error.to_string())?;
+                }
             }
             UiEffect::View { view, command } => {
                 result = view_applied(view, command, self.apply_view(view, command).await)?;
@@ -1036,51 +1035,44 @@ impl NativeUiPort {
         }
     }
 
+    async fn focus_bubble(&self, window: tauri::WebviewWindow) -> Result<(), String> {
+        let state = &self.state;
+        let main = state
+            .app
+            .get_webview_window("main")
+            .ok_or("メイン画面がありません")?;
+        window
+            .set_focusable(true)
+            .map_err(|error| error.to_string())?;
+        let focused = crate::windows::activate_and_focus_window(
+            &main,
+            &window,
+            state.bubble_focus_events(),
+            None,
+        )
+        .await
+        .map_err(|error| error.message)?;
+        if focused.focused {
+            Ok(())
+        } else {
+            Err("吹き出しをキーボード操作できる状態にできません".into())
+        }
+    }
+
     async fn apply_view(&self, view: PresenterId, command: ViewCommand) -> Result<(), String> {
         let state = &self.state;
         match (view, command) {
-            (PresenterId::Bubble, ViewCommand::Hide) => {
-                crate::webview_event::emit_to(&state.app, "bubble", "coosenpai:bubble:clear", &())
-                    .map_err(|error| error.to_string())?;
-                state
-                    .app
-                    .get_webview_window("bubble")
-                    .ok_or("吹き出しがありません")?
-                    .hide()
-                    .map_err(|error| error.to_string())
-            }
-            (PresenterId::Bubble, ViewCommand::Show) => {
-                let window = state
-                    .app
-                    .get_webview_window("bubble")
-                    .ok_or("吹き出しがありません")?;
-                crate::windows::window_focus::present_window(&window).await
-            }
+            (PresenterId::Bubble, ViewCommand::Hide) => self
+                .bubble_windows
+                .hide(&state.app)
+                .map_err(|error| error.to_string()),
+            (PresenterId::Bubble, ViewCommand::Show) => self.bubble_windows.show(&state.app).await,
             (PresenterId::Bubble, ViewCommand::Front) => {
-                let window = state
-                    .app
-                    .get_webview_window("bubble")
-                    .ok_or("吹き出しがありません")?;
-                let main = state
-                    .app
-                    .get_webview_window("main")
-                    .ok_or("メイン画面がありません")?;
-                window
-                    .set_focusable(true)
+                let window = self
+                    .bubble_windows
+                    .focus_target(&state.app)
                     .map_err(|error| error.to_string())?;
-                let focused = crate::windows::activate_and_focus_window(
-                    &main,
-                    &window,
-                    state.bubble_focus_events(),
-                    None,
-                )
-                .await
-                .map_err(|error| error.message)?;
-                if focused.focused {
-                    Ok(())
-                } else {
-                    Err("吹き出しをキーボード操作できる状態にできません".into())
-                }
+                self.focus_bubble(window).await
             }
             (PresenterId::Chat, ViewCommand::Show | ViewCommand::Front) => {
                 crate::windows::apply_main_show(&state.app).await

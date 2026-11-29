@@ -58,7 +58,11 @@ export function SpeechPopupView(): ReactElement {
   };
   const speech = snapshot?.speech;
   const locale: Locale = snapshot?.language ?? "ja";
-  const errorMessage = error ?? speech?.message ?? undefined;
+  const stopMessage = speech?.warningKind === "recording-limit"
+    ? t(locale, "speechPopup.recordingLimit")
+    : speech?.warningKind === "input-device-stopped" || speech?.warningKind === "recording-stopped"
+      ? t(locale, "speechPopup.inputStopped") : speech?.message;
+  const errorMessage = error ?? stopMessage ?? undefined;
   return <main className="speech-card" onKeyDown={keyDown}>
     <header><AvatarBlob color={snapshot?.avatarColor} image={snapshot?.avatarImagePng} size={24} state={speech?.phase === "recording" ? "thinking" : "open"} /><span className={`recording-dot${speech?.phase === "recording" ? " active" : ""}`} /><strong>{t(locale, "speechPopup.title", { name: snapshot?.companionDisplayName ?? t(locale, "modelPopup.companionDefault") })}</strong></header>
     {speech?.phase === "confirming"

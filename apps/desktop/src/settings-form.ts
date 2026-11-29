@@ -1,4 +1,4 @@
-import type { CaptureAllowedApp, CompanionReminder, ConfigPatch, CooSenpaiConfig, PopupQuickAction, ProviderName, WatchAppConfig, WorkAllowedRoot } from "./types.js";
+import type { Assertiveness, CaptureAllowedApp, CompanionReminder, ConfigPatch, CooSenpaiConfig, PopupQuickAction, ProviderName, WatchAppConfig, WorkAllowedRoot } from "./types.js";
 import { t, type Locale, type TranslationKey } from "./i18n/index.js";
 import type { SettingsCategory } from "./settings-categories.js";
 
@@ -77,7 +77,7 @@ export interface FormState {
   copyLastReplyShortcut: string;
   textQuickActions: PopupQuickAction[];
   imageQuickActions: PopupQuickAction[];
-  assertiveness: "low" | "normal" | "high";
+  assertiveness: Assertiveness;
   sendDebounceMs: string;
   framesPerSend: string;
   appWindowLimit: string;

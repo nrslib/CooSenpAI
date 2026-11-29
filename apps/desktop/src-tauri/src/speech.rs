@@ -41,6 +41,7 @@ pub struct SpeechController {
     input_devices: Arc<dyn SpeechInputDevicePort>,
     pub(crate) lifecycle: Arc<Mutex<SpeechLifecycle>>,
     transcript: Mutex<SpeechTranscript>,
+    session_diagnostics: Mutex<diagnostics::SessionDiagnostics>,
     projection: tokio::sync::Mutex<()>,
     cancel_completed: Notify,
 }
@@ -76,7 +77,7 @@ impl SpeechPopupSnapshot {
 }
 
 impl SpeechController {
-    pub fn new(paths: &ConfigPaths) -> Self {
+    pub fn new(paths: &ConfigPaths, logger: Arc<dyn coosenpai_core::ports::RuntimeLogger>) -> Self {
         let executable_dir = std::env::current_exe()
             .ok()
             .and_then(|path| path.parent().map(ToOwned::to_owned));
@@ -88,12 +89,15 @@ impl SpeechController {
             }
         };
         Self {
-            speech_port: Mutex::new(helper.map(crate::platform::speech_port)),
+            speech_port: Mutex::new(
+                helper.map(|helper| crate::platform::speech_port(helper, logger)),
+            ),
             permission_port: Mutex::new(Arc::new(crate::platform::MacSpeechPermissions)),
             key_state: crate::platform::speech_key_state(),
             input_devices: crate::platform::speech_input_devices(),
             lifecycle: Arc::new(Mutex::new(SpeechLifecycle::default())),
             transcript: Mutex::new(SpeechTranscript::default()),
+            session_diagnostics: Mutex::new(diagnostics::SessionDiagnostics::default()),
             projection: tokio::sync::Mutex::new(()),
             cancel_completed: Notify::new(),
         }
@@ -122,11 +126,28 @@ impl SpeechController {
         let command_generation = permit
             .fence(crate::command_guard::GenerationResource::Speech)
             .ok_or_else(|| locale_text(TextKey::SpeechGenerationMissing, locale).to_owned())?;
-        let Some(generation) = self
-            .lifecycle()
-            .start_with_generation(cancellation.clone(), command_generation.value)
-        else {
-            return Err(locale_text(TextKey::SpeechStartFailed, locale).to_owned());
+        let config = state.runtime_config();
+        let mut speech_config = config.speech.clone();
+        if source == SpeechSource::Composer {
+            speech_config.mode = "toggle".to_owned();
+        }
+        let generation = {
+            let mut lifecycle = self.lifecycle();
+            let Some(generation) =
+                lifecycle.start_with_generation(cancellation.clone(), command_generation.value)
+            else {
+                return Err(locale_text(TextKey::SpeechStartFailed, locale).to_owned());
+            };
+            self.session_diagnostics
+                .lock()
+                .expect("speech diagnostics")
+                .begin(
+                    state.logger.as_ref(),
+                    generation,
+                    &speech_config.mode,
+                    &speech_config.input_device,
+                );
+            generation
         };
         self.transcript().begin(generation);
         log_stage(
@@ -134,24 +155,21 @@ impl SpeechController {
             generation,
             SpeechStage::Starting(source),
         );
-        if source == SpeechSource::Shortcut {
-            let config = state.runtime_config();
-            if config.speech.mode == "pushToTalk" {
-                if let Some(shortcut) = config.keymap.microphone {
-                    let controller = self.clone();
-                    let poll_state = state.clone();
-                    tauri::async_runtime::spawn(async move {
-                        controller
-                            .monitor_key_release(poll_state, generation, shortcut)
-                            .await;
-                    });
-                }
+        if source == SpeechSource::Shortcut && speech_config.mode == "pushToTalk" {
+            if let Some(shortcut) = config.keymap.microphone {
+                let controller = self.clone();
+                let poll_state = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    controller
+                        .monitor_key_release(poll_state, generation, shortcut)
+                        .await;
+                });
             }
         }
         let controller = self.clone();
         tauri::async_runtime::spawn(async move {
             controller
-                .start_after_transition(state, source, generation, cancellation)
+                .start_after_transition(state, source, generation, cancellation, speech_config)
                 .await;
         });
         Ok(())
@@ -163,6 +181,7 @@ impl SpeechController {
         source: SpeechSource,
         generation: u64,
         cancellation: CancellationToken,
+        speech_config: coosenpai_core::config::SpeechConfig,
     ) {
         let locale = Locale::from_config(&state.runtime_config().ui.language);
         if !self.continue_start(&state, generation).await {
@@ -258,13 +277,17 @@ impl SpeechController {
             .await;
             return;
         };
-        let config = state.runtime_config();
-        let speech_locale = config.speech.locale;
+        let speech_locale = speech_config.locale;
         let (input_device, device_warning) =
-            self.resolve_input_device_for_locale(&config.speech.input_device, locale);
+            self.resolve_input_device_for_locale(&speech_config.input_device, locale);
         log_stage(state.logger.as_ref(), generation, SpeechStage::HelperStart);
         let mut session = match speech
-            .start(&speech_locale, &input_device, cancellation.clone())
+            .start(
+                &speech_locale,
+                &input_device,
+                &speech_config.mode,
+                cancellation.clone(),
+            )
             .await
         {
             Ok(session) => session,
@@ -497,6 +520,10 @@ impl SpeechController {
         match outcome {
             StartOutcome::Continue => true,
             StartOutcome::FinishBeforeStart => {
+                self.session_diagnostics
+                    .lock()
+                    .expect("speech diagnostics")
+                    .end(state.logger.as_ref(), generation, false);
                 self.reset_view(state, generation).await;
                 false
             }
@@ -524,7 +551,7 @@ impl SpeechController {
                 locale: _,
                 microphone,
                 recognition,
-                engine: _,
+                engine,
             } => {
                 let snapshot = state
                     .publish_event(crate::snapshot_presenter::SnapshotEvent::Speech {
@@ -539,7 +566,11 @@ impl SpeechController {
                     && snapshot.speech.phase == "recording"
                     && self.lifecycle().accepts_session_events(generation)
                 {
-                    log_stage(state.logger.as_ref(), generation, SpeechStage::Recording);
+                    log_stage(
+                        state.logger.as_ref(),
+                        generation,
+                        SpeechStage::Recording { engine },
+                    );
                 }
                 false
             }
@@ -553,6 +584,34 @@ impl SpeechController {
                 false
             }
             SpeechEvent::Warning { kind, message } => {
+                let reason = match kind.as_str() {
+                    "recording-limit" => Some("recording-limit"),
+                    "input-device-stopped" => Some("input-device"),
+                    "recording-stopped" => Some("recording-stopped"),
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    self.session_diagnostics
+                        .lock()
+                        .expect("speech diagnostics")
+                        .reason(generation, reason);
+                    let outcome = {
+                        let mut lifecycle = self.lifecycle();
+                        if lifecycle.accepts_session_events(generation) {
+                            lifecycle.finish()
+                        } else {
+                            None
+                        }
+                    };
+                    if outcome.is_some() {
+                        state
+                            .publish_event(crate::snapshot_presenter::SnapshotEvent::Speech {
+                                generation,
+                                event: SpeechResult::FinishRequested,
+                            })
+                            .await;
+                    }
+                }
                 let locale = Locale::from_config(&state.runtime_config().ui.language);
                 let message = localize_audio_message(&kind, &message, locale);
                 state
@@ -605,6 +664,10 @@ impl SpeechController {
                 true
             }
             SpeechEvent::Closed => {
+                self.session_diagnostics
+                    .lock()
+                    .expect("speech diagnostics")
+                    .reason(generation, "recording-stopped");
                 self.fail_without_final(state, generation).await;
                 true
             }
@@ -643,8 +706,16 @@ impl SpeechController {
         let Ok(Some(plan)) = response.await else {
             return;
         };
-        let Some(outcome) = self.lifecycle().claim_final_outcome(generation, plan) else {
-            return;
+        let outcome = {
+            let mut lifecycle = self.lifecycle();
+            let Some(outcome) = lifecycle.claim_final_outcome(generation, plan) else {
+                return;
+            };
+            self.session_diagnostics
+                .lock()
+                .expect("speech diagnostics")
+                .end(state.logger.as_ref(), generation, false);
+            outcome
         };
         let chars = text.chars().count();
         match outcome {
@@ -745,10 +816,30 @@ impl SpeechController {
     }
 
     async fn fail(&self, state: &Arc<DesktopState>, generation: u64, message: &str) {
+        self.fail_with_kind(state, generation, "runtime", message, message)
+            .await;
+    }
+
+    async fn fail_with_kind(
+        &self,
+        state: &Arc<DesktopState>,
+        generation: u64,
+        kind: &str,
+        original: &str,
+        message: &str,
+    ) {
         if !self.lifecycle().complete(generation) {
             return;
         }
+        self.session_diagnostics
+            .lock()
+            .expect("speech diagnostics")
+            .failure(state.logger.as_ref(), generation, kind, original);
         log_stage(state.logger.as_ref(), generation, SpeechStage::Failed);
+        self.session_diagnostics
+            .lock()
+            .expect("speech diagnostics")
+            .end(state.logger.as_ref(), generation, false);
         let _projection = self.projection.lock().await;
         if !self.lifecycle().can_apply_cleanup(generation) {
             return;

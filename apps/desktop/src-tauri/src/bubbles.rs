@@ -1,7 +1,7 @@
 use crate::state::DesktopState;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -172,7 +172,7 @@ pub(crate) enum BubblePresentationOutcome {
 
 pub struct BubbleState {
     entries: Vec<BubbleEntry>,
-    hovered: HashSet<String>,
+    hovered: HashMap<String, HashSet<String>>,
     generation: u64,
     conversation_generation: u64,
     acknowledgement: watch::Sender<u64>,
@@ -192,7 +192,7 @@ impl Default for BubbleState {
         let (acknowledgement, _) = watch::channel(0);
         Self {
             entries: Vec::new(),
-            hovered: HashSet::new(),
+            hovered: HashMap::new(),
             generation: 0,
             conversation_generation: 0,
             acknowledgement,
@@ -349,7 +349,7 @@ impl BubbleState {
             .iter()
             .map(|entry| entry.record.id.as_str())
             .collect::<HashSet<_>>();
-        self.hovered.retain(|id| retained.contains(id.as_str()));
+        self.hovered.retain(|id, _| retained.contains(id.as_str()));
         self.mark_changed();
         true
     }
@@ -369,7 +369,7 @@ impl BubbleState {
             .iter()
             .map(|entry| entry.record.id.as_str())
             .collect::<HashSet<_>>();
-        self.hovered.retain(|id| retained.contains(id.as_str()));
+        self.hovered.retain(|id, _| retained.contains(id.as_str()));
         self.mark_changed();
         true
     }
@@ -457,7 +457,7 @@ impl BubbleState {
         let replacing_front = self.active_id.as_ref() == Some(&record.id);
         self.retire_cards(replaced_ids, now);
         retain_entries(&mut self.entries, |item| item.record.id != record.id);
-        self.hovered.retain(|id| !replaced_ids.contains(id));
+        self.hovered.retain(|id, _| !replaced_ids.contains(id));
         let id = record.id.clone();
         let reading_remaining = reading_delay(&record.message);
         self.entries.push(BubbleEntry {
@@ -517,7 +517,7 @@ impl BubbleState {
             .iter()
             .map(|entry| entry.record.id.as_str())
             .collect::<HashSet<_>>();
-        self.hovered.retain(|id| retained.contains(id.as_str()));
+        self.hovered.retain(|id, _| retained.contains(id.as_str()));
         self.mark_changed();
         true
     }
@@ -591,7 +591,7 @@ impl BubbleState {
         });
         let entries = &self.entries;
         self.hovered
-            .retain(|id| entries.iter().any(|entry| entry.record.id == *id));
+            .retain(|id, _| entries.iter().any(|entry| entry.record.id == *id));
         if self.entries.len() == previous_entry_count && self.hovered.len() == previous_hover_count
         {
             return false;
@@ -613,7 +613,7 @@ impl BubbleState {
         retain_entries(&mut self.entries, |entry| {
             entry.record.message_kind != message_kind
         });
-        self.hovered.retain(|id| !removed.contains(id));
+        self.hovered.retain(|id, _| !removed.contains(id));
         self.mark_changed();
         true
     }
@@ -666,16 +666,34 @@ impl BubbleState {
         })
     }
 
-    pub fn set_hover(&mut self, id: &str, hovering: bool) {
-        let changed = if hovering {
+    pub fn set_hover(&mut self, window: String, id: &str, hovering: bool) {
+        let was_hovered = self.hovered.contains_key(id);
+        if hovering {
             if !self.entries.iter().any(|entry| entry.record.id == id) {
                 return;
             }
-            self.hovered.insert(id.to_owned())
-        } else {
-            self.hovered.remove(id)
-        };
-        if changed {
+            self.hovered
+                .entry(id.to_owned())
+                .or_default()
+                .insert(window);
+        } else if let Some(windows) = self.hovered.get_mut(id) {
+            windows.remove(&window);
+            if windows.is_empty() {
+                self.hovered.remove(id);
+            }
+        }
+        if was_hovered != self.hovered.contains_key(id) {
+            self.mark_changed();
+        }
+    }
+
+    fn clear_window_hover(&mut self, window: &str) {
+        let before = self.hovered.len();
+        self.hovered.retain(|_, windows| {
+            windows.remove(window);
+            !windows.is_empty()
+        });
+        if self.hovered.len() != before {
             self.mark_changed();
         }
     }
@@ -684,7 +702,7 @@ impl BubbleState {
         let before = self.entries.len();
         let hovered = &self.hovered;
         retain_entries(&mut self.entries, |entry| {
-            hovered.contains(&entry.record.id)
+            hovered.contains_key(&entry.record.id)
                 || entry.expires_at.is_none_or(|expires_at| expires_at > now)
         });
         let expired = before != self.entries.len();
@@ -748,7 +766,7 @@ impl BubbleState {
     fn next_expiry(&self) -> Option<Instant> {
         self.entries
             .iter()
-            .filter(|entry| !self.hovered.contains(&entry.record.id))
+            .filter(|entry| !self.hovered.contains_key(&entry.record.id))
             .filter_map(|entry| entry.expires_at)
             .chain(self.entries.iter().filter_map(|entry| entry.reading_until))
             .min()
@@ -858,6 +876,7 @@ pub(crate) enum BubbleMutation {
         interaction: Option<Box<BubbleInteraction>>,
     },
     Hover {
+        window: String,
         id: String,
         hovering: bool,
     },
@@ -944,10 +963,11 @@ pub(crate) async fn wait_for_card_milestone_with_cancellation(
         .unwrap_or(false)
 }
 
-pub async fn set_hover(state: Arc<DesktopState>, id: &str, hovering: bool) {
+pub async fn set_hover(state: Arc<DesktopState>, window: &str, id: &str, hovering: bool) {
     mutate(
         &state,
         BubbleMutation::Hover {
+            window: window.to_owned(),
             id: id.to_owned(),
             hovering,
         },

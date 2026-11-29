@@ -53,13 +53,13 @@ pub fn speech_input_devices() -> std::sync::Arc<dyn coosenpai_core::ports::Speec
 
 pub fn speech_port(
     helper: std::path::PathBuf,
+    logger: std::sync::Arc<dyn coosenpai_core::ports::RuntimeLogger>,
 ) -> std::sync::Arc<dyn coosenpai_core::ports::SpeechPort> {
     let debug_dump_wav =
         std::env::var_os("COOSENPAI_SPEECH_DUMP_WAV").map(std::path::PathBuf::from);
-    std::sync::Arc::new(coosenpai_platform_macos::MacSpeech::new(
-        helper,
-        debug_dump_wav,
-    ))
+    std::sync::Arc::new(
+        coosenpai_platform_macos::MacSpeech::new(helper, debug_dump_wav).with_logger(logger),
+    )
 }
 
 pub fn hearing_port(

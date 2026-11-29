@@ -95,7 +95,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .now-debug-actions button, .detail-link { padding: 0; color: var(--accent); background: transparent; font-size: 12px; }
 .now-details-button { flex: 0 0 auto; width: 26px; height: 26px; padding: 4px; color: var(--accent); }
 .now-details-button svg { width: 18px; height: 18px; }
-.assertiveness-chips { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; padding: 7px 12px 0; }
+.assertiveness-chips { display: grid; grid-template-columns: repeat(4, minmax(max-content, 1fr)); gap: 5px; padding: 7px 12px 0; }
 .assertiveness-temporary-note { grid-column: 1 / -1; color: var(--muted); font-size: 11px; text-align: center; }
 .assertiveness-chips button { padding: 5px 4px; color: var(--muted); background: var(--surface-raised); border: 1px solid var(--line); border-radius: 999px; font-size: 11px; }
 .assertiveness-chips button[aria-pressed="true"] { color: var(--text); background: var(--accent-soft); border-color: var(--accent); }

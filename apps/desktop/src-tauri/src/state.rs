@@ -343,7 +343,7 @@ impl DesktopState {
             companion_usage_summary(&paths, config.companion.daily_proactive_limit);
         let permission = crate::platform::screen_capture_permission();
         let audio_permissions = permission::current_audio_permissions(logger.as_ref());
-        let speech = Arc::new(crate::speech::SpeechController::new(&paths));
+        let speech = Arc::new(crate::speech::SpeechController::new(&paths, logger.clone()));
         let hearing = Arc::new(crate::hearing::HearingController::new(
             &paths,
             logger.clone(),

@@ -1,10 +1,10 @@
-import type { AppSnapshot, ConversationEntry, DebugCatalog, DebugDetail } from "./types.js";
+import type { AppSnapshot, Assertiveness, ConversationEntry, DebugCatalog, DebugDetail } from "./types.js";
 import { t, type Locale } from "./i18n/index.js";
 
 export function effectiveAssertiveness(
   snapshot: AppSnapshot,
   now = Date.now(),
-): "low" | "normal" | "high" {
+): Assertiveness {
   const temporary = snapshot.temporaryAssertiveness;
   return temporary !== undefined && new Date(temporary.expiresAt).getTime() > now
     ? temporary.value

@@ -1511,6 +1511,8 @@ final class HearingSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             queue: DispatchQueue.main,
             startRecording: {},
             stopRecording: {},
+            recordingInputFailure: { nil },
+            onAutomaticStop: { _ in },
             emit: { [weak self] output in
                 self?.audioProcessingQueue.async { [weak self] in
                     self?.handleSpeechOutput(

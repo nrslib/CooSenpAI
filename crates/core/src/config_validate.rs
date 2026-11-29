@@ -2,6 +2,7 @@ use super::{
     is_macos_shortcut_key, is_valid_avatar_path, is_valid_persona_name, issue, shortcut_identity,
     Config, ConfigError, ConfigValidationIssue, CONFIG_VERSION, PENDING_DELIVERY_ITEM_MAX_BYTES,
 };
+use crate::companion_assertiveness::ASSERTIVENESS_LEVELS;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -28,7 +29,7 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     if !super::is_valid_bubble_display(&config.bubble.display) {
         issues.push(issue(
             "bubble.display",
-            "main / cursor / front / display:<UUID> のいずれかで指定してください。",
+            "main / cursor / front / all / display:<UUID> のいずれかで指定してください。",
         ));
     }
     validate_providers(config, &mut issues);
@@ -740,13 +741,13 @@ fn validate_companion(config: &Config, issues: &mut Vec<ConfigValidationIssue>) 
             "1以上20以下の制御文字を含まない名前で指定してください。",
         ));
     }
-    if !matches!(
-        config.companion.assertiveness.as_str(),
-        "low" | "normal" | "high"
-    ) {
+    if !ASSERTIVENESS_LEVELS.contains(&config.companion.assertiveness.as_str()) {
         issues.push(issue(
             "companion.assertiveness",
-            "low、normal、high のいずれかで指定してください。",
+            format!(
+                "{} のいずれかで指定してください。",
+                ASSERTIVENESS_LEVELS.join("、")
+            ),
         ));
     }
 }

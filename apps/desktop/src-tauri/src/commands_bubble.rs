@@ -182,6 +182,7 @@ pub async fn bubble_renderer_ready(
             .request(
                 crate::ui_events::UiView::Bubble,
                 crate::ui_events::UiEvent::BubbleRendererReady {
+                    window: window.label().to_owned(),
                     attempt: payload.attempt,
                 },
             )
@@ -236,6 +237,6 @@ pub async fn bubble_view_input<R: tauri::Runtime>(
     {
         return Err("入力文が長すぎます".into());
     }
-    host.input_view(payload).await?;
+    host.input_view(window.label().to_owned(), payload).await?;
     Ok(IpcResult::success(()))
 }

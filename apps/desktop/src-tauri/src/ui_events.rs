@@ -185,9 +185,12 @@ pub(crate) enum UiEvent {
     BubbleExpiry(u64),
     BubbleEdgePoll {
         at_edge: bool,
+        edge_display: Option<String>,
         config_revision: u64,
     },
     BubbleEdgeRecallReset,
+    BubbleDisplaysChanged,
+    BubbleWindowRemoved(String),
     ThoughtObserved {
         runtime: Box<coosenpai_core::runtime::RuntimeSnapshot>,
         initial: bool,
@@ -271,6 +274,7 @@ pub(crate) enum UiEvent {
     },
     BubbleRefresh,
     BubbleRendererReady {
+        window: String,
         attempt: u32,
     },
     BubbleWindow(crate::bubbles::presenter::BubbleWindowEvent),
@@ -338,7 +342,10 @@ pub(crate) enum UiEvent {
     },
     BubbleHideExpired(u64),
     BubbleTypingTick(u64),
-    BubbleResize(u32),
+    BubbleResize {
+        window: String,
+        height: u32,
+    },
     BubbleClick {
         id: String,
         body: bool,
@@ -353,8 +360,8 @@ pub(crate) enum UiEvent {
     SelectConversation(String),
     BubbleFocused(bool),
     RequestFocus,
-    PointerPassthrough,
-    RestorePointer,
+    PointerPassthrough(String),
+    RestorePointer(String),
     AvatarVisibility(Option<bool>),
     EmptyClipboard,
     OpenMain,
@@ -474,13 +481,16 @@ pub(crate) enum UiEffect {
         reply_anchor: Option<coosenpai_core::ports::ScreenPoint>,
     },
     BubbleResize {
+        window: String,
         height: u32,
         position: String,
         display: String,
         reply_anchor: Option<coosenpai_core::ports::ScreenPoint>,
     },
     BubbleFocused(bool),
-    Pointer(bool),
+    Pointer(bool, Option<String>),
+    BubbleFocusWindow(String),
+    BubbleRendererMounted(String),
     SelectConversation(String),
     Deliver {
         child: PresenterId,
@@ -648,7 +658,10 @@ impl UiEvent {
             Self::SettingsPreviewCompleted(_) => "SettingsPreviewCompleted".into(),
             Self::Panel { owner, .. } => format!("Panel({owner:?})"),
             Self::ModelPicker(_) => "ModelPicker".into(),
-            Self::BubbleView(crate::bubble_controls_presenter::BubbleViewEvent::Input(input)) => {
+            Self::BubbleView(crate::bubble_controls_presenter::BubbleViewEvent::Input {
+                input,
+                ..
+            }) => {
                 format!("BubbleView({})", input.label())
             }
             Self::BubbleView(crate::bubble_controls_presenter::BubbleViewEvent::Completed {
@@ -686,7 +699,7 @@ impl UiEvent {
             Self::BubbleMutation { .. } => "BubbleMutation".into(),
             Self::BubbleWindow(_) => "BubbleWindow".into(),
             Self::BubbleRefresh => "BubbleRefresh".into(),
-            Self::BubbleRendererReady { attempt } => format!("BubbleRendererReady({attempt})"),
+            Self::BubbleRendererReady { attempt, .. } => format!("BubbleRendererReady({attempt})"),
             Self::AvatarWindow(_) => "AvatarWindow".into(),
             Self::AvatarRead { .. } => "AvatarRead".into(),
             Self::AvatarRenderFailed { revision, .. } => format!("AvatarRenderFailed({revision})"),
@@ -736,11 +749,11 @@ impl UiEvent {
             Self::SelectConversation(_) => "SelectConversation".into(),
             Self::BubbleTypingTick(epoch) => format!("BubbleTypingTick({epoch})"),
             Self::BubbleHideExpired(generation) => format!("BubbleHideExpired({generation})"),
-            Self::BubbleResize(_) => "BubbleResize".into(),
+            Self::BubbleResize { .. } => "BubbleResize".into(),
             Self::RequestFocus => "RequestFocus".into(),
             Self::BubbleFocused(focused) => format!("BubbleFocused({focused})"),
-            Self::PointerPassthrough => "PointerPassthrough".into(),
-            Self::RestorePointer => "RestorePointer".into(),
+            Self::PointerPassthrough(_) => "PointerPassthrough".into(),
+            Self::RestorePointer(_) => "RestorePointer".into(),
             Self::AvatarVisibility(_) => "AvatarVisibility".into(),
             Self::EmptyClipboard => "EmptyClipboard".into(),
             Self::OpenMain => "OpenMain".into(),
@@ -814,6 +827,8 @@ impl UiEvent {
             Self::FactCandidateLoaded(_) => "FactCandidateLoaded".to_owned(),
             Self::BubbleExpiry(epoch) => format!("BubbleExpiry({epoch})"),
             Self::BubbleEdgePoll { at_edge, .. } => format!("BubbleEdgePoll({at_edge})"),
+            Self::BubbleDisplaysChanged => "BubbleDisplaysChanged".into(),
+            Self::BubbleWindowRemoved(_) => "BubbleWindowRemoved".into(),
             Self::BubbleEdgeRecallReset => "BubbleEdgeRecallReset".to_owned(),
             Self::ThoughtObserved { .. } => "ThoughtObserved".to_owned(),
             Self::ObserverDisplayTick { .. } => "ObserverDisplayTick".to_owned(),

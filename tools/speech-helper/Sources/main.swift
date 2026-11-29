@@ -29,10 +29,22 @@ private func permissionName(_ status: AVAuthorizationStatus) -> String {
     }
 }
 
-private final class SpeechSession: @unchecked Sendable {
+#if SPEECH_HELPER_TESTING
+// テストビルドの WAV 入力でのみ使用し、通常起動には注入口を設けない。
+struct SpeechSessionTestDependencies {
+    let analysis: SpeechAnalysis
+    let scheduler: SpeechDeadlineScheduler
+    let now: () -> TimeInterval
+    let defaultDevice: () -> AudioDeviceID?
+    let inputFailure: (AudioDeviceID?) -> String?
+}
+#endif
+
+final class SpeechSession: @unchecked Sendable {
     private let locale: Locale
     private let engine: SpeechEngine
     private let inputDevice: String
+    private let toggle: Bool
     private let debugInputWavPath: String?
     private let debugDumpWavPath: String?
     private let audioEngine = AVAudioEngine()
@@ -40,16 +52,50 @@ private final class SpeechSession: @unchecked Sendable {
     private var debugInputPlayer: DebugInputWavPlayer?
     private var debugWavDump: SpeechWavDump?
     private var recognitionSession: SpeechRecognitionSession?
+    private let startedAt = ProcessInfo.processInfo.systemUptime
+    private var stopReason = "error"
     private var terminal = false
     private var terminalResultEmitted = false
     private var tapInstalled = false
     private var finishRequested = false
     private var earlyFinishDeadline: DispatchWorkItem?
+    private var recordingGuard: SpeechRecordingGuard?
+    private var configurationObserver: NSObjectProtocol?
+    private var defaultInputListener: AudioObjectPropertyListenerBlock?
+    private var selectedDevice: AudioDeviceID?
+    private var followsDefaultInput: Bool
+#if SPEECH_HELPER_TESTING
+    var testDependencies: SpeechSessionTestDependencies?
 
-    init(locale: Locale, engine: SpeechEngine, inputDevice: String, debugInputWavPath: String?, debugDumpWavPath: String?) {
+    func testConfigurationChange() {
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: audioEngine)
+    }
+
+    func testBufferArrived() {
+        recordingGuard?.bufferArrived()
+    }
+#endif
+
+    private var scheduler: SpeechDeadlineScheduler {
+#if SPEECH_HELPER_TESTING
+        if let testDependencies { return testDependencies.scheduler }
+#endif
+        return MainQueueSpeechDeadlineScheduler()
+    }
+
+    private var recordingTime: TimeInterval {
+#if SPEECH_HELPER_TESTING
+        if let testDependencies { return testDependencies.now() }
+#endif
+        return ProcessInfo.processInfo.systemUptime
+    }
+
+    init(locale: Locale, engine: SpeechEngine, inputDevice: String, toggle: Bool, debugInputWavPath: String?, debugDumpWavPath: String?) {
         self.locale = locale
         self.engine = engine
         self.inputDevice = inputDevice
+        self.followsDefaultInput = inputDevice == "default"
+        self.toggle = toggle
         self.debugInputWavPath = debugInputWavPath
         self.debugDumpWavPath = debugDumpWavPath
     }
@@ -94,16 +140,15 @@ private final class SpeechSession: @unchecked Sendable {
                 try configureInputDevice(input)
                 format = input.outputFormat(forBus: 0)
             }
-            let analysis = engine.makeAnalysis(
-                locale: locale, inputFormat: format,
-                traceResults: debugInputWavPath != nil, diagnostic: diagnostic
-            )
+            let analysis = makeAnalysis(format: format)
             let recognition = SpeechRecognitionSession(
                 locale: locale, audio: audio, analysis: analysis,
-                scheduler: MainQueueSpeechDeadlineScheduler(),
+                scheduler: scheduler,
                 queue: DispatchQueue.main,
                 startRecording: { [weak self] in self?.startRecording(format: format, microphone: microphone) },
                 stopRecording: { [weak self] in self?.stopRecording() },
+                recordingInputFailure: { [weak self] in self?.recordingGuard?.failureReason() },
+                onAutomaticStop: { [weak self] reason in self?.recordingStoppedAutomatically(reason: reason) },
                 emit: { [weak self] output in self?.handleOutput(output) },
                 diagnostic: diagnostic
             )
@@ -116,13 +161,27 @@ private final class SpeechSession: @unchecked Sendable {
         }
     }
 
+    private func makeAnalysis(format: AVAudioFormat) -> SpeechAnalysis {
+#if SPEECH_HELPER_TESTING
+        if let testDependencies {
+            precondition(debugInputPlayer != nil, "テスト用の差し替えには WAV 入力が必要です")
+            return testDependencies.analysis
+        }
+#endif
+        return engine.makeAnalysis(locale: locale, inputFormat: format,
+                                   traceResults: debugInputWavPath != nil, diagnostic: diagnostic)
+    }
+
     private func configureInputDevice(_ input: AVAudioInputNode) throws {
-        guard inputDevice != "default" else { return }
+        if followsDefaultInput {
+            return
+        }
         do {
-            try selectInputDevice(inputDevice, inputNode: input)
+            selectedDevice = try selectInputDevice(inputDevice, inputNode: input)
         } catch {
             do { try useDefaultInputDevice(inputNode: input) }
             catch { throw SpeechAnalysisFailure(kind: "input-device", message: "マイクの入力デバイスを選択できませんでした") }
+            followsDefaultInput = true
             emit([
                 "event": "warning", "kind": "input-device-fallback",
                 "message": "選択したマイクを利用できないため、システム既定を使います",
@@ -146,9 +205,11 @@ private final class SpeechSession: @unchecked Sendable {
                     return
                 }
             }
+            prepareRecordingGuard()
             let dump = debugWavDump
             audioEngine.inputNode.installTap(onBus: 0, bufferSize: 1_024, format: format) { [weak self] buffer, _ in
                 guard let self else { return }
+                self.recordingGuard?.bufferArrived()
                 do {
                     try dump?.append(buffer)
                 } catch {
@@ -163,6 +224,7 @@ private final class SpeechSession: @unchecked Sendable {
             tapInstalled = true
             audioEngine.prepare()
             try audioEngine.start()
+            observeRecording()
             emit([
                 "event": "ready", "locale": locale.identifier,
                 "engine": engine.name,
@@ -175,6 +237,8 @@ private final class SpeechSession: @unchecked Sendable {
 
     private func startDebugInput(_ player: DebugInputWavPlayer, microphone: AVAuthorizationStatus) {
         diagnostic("event=debug-input-start frames=\(player.frameLength) sampleRate=\(player.format.sampleRate)")
+        prepareRecordingGuard()
+        observeRecording()
         emit([
             "event": "ready", "locale": locale.identifier,
             "engine": engine.name,
@@ -183,6 +247,7 @@ private final class SpeechSession: @unchecked Sendable {
         player.start(
             onBuffer: { [weak self] buffer in
                 guard let self else { return }
+                self.recordingGuard?.bufferArrived()
                 if self.audio.enqueue(buffer) {
                     DispatchQueue.main.async { self.recognitionSession?.audioAvailable() }
                 }
@@ -202,10 +267,90 @@ private final class SpeechSession: @unchecked Sendable {
         )
     }
 
+    private func prepareRecordingGuard() {
+        let monitor = SpeechRecordingGuard(
+            scheduler: scheduler, now: { [unowned self] in self.recordingTime },
+            inputFailure: { [weak self] in self?.recordingInputFailure() },
+            stopRecording: { [weak self] reason in self?.recognitionSession?.stopAutomatically(reason: reason) }
+        )
+        recordingGuard = monitor
+    }
+
+    private func observeRecording() {
+        // 既定追従の AudioUnit は集約デバイスを返すため、開始時点の実入力を監視する。
+        selectedDevice = SpeechRecordingGuard.baselineInputDevice(
+            followsDefault: followsDefaultInput, selectedDevice: selectedDevice,
+            defaultDevice: followsDefaultInput ? recordingDefaultDeviceID() : nil
+        )
+        recordingGuard?.start(toggle: toggle)
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: audioEngine, queue: nil
+        ) { [weak self] _ in
+            self?.recordingGuard?.noteConfigurationChange()
+            // 通知は engine 内部の queue から来るため、戻ってから録音を解放する。
+            DispatchQueue.main.async { self?.recognitionSession?.checkRecordingInput() }
+        }
+        guard debugInputPlayer == nil else { return }
+        diagnostic("event=input-selected uid=\(String(reflecting: inputDevice)) name=\(String(reflecting: selectedDevice.flatMap(inputDeviceName) ?? "unavailable")) deviceID=\(selectedDevice.map(String.init) ?? "unavailable") followsDefault=\(followsDefaultInput)")
+        if followsDefaultInput {
+            let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.recognitionSession?.checkRecordingInput()
+            }
+            var address = defaultInputDeviceAddress()
+            let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+            if status == noErr { defaultInputListener = listener }
+            else { diagnostic("event=default-input-observer-failed status=\(status)") }
+        }
+    }
+
+    private func recordingDefaultDeviceID() -> AudioDeviceID? {
+#if SPEECH_HELPER_TESTING
+        if let testDependencies { return testDependencies.defaultDevice() }
+#endif
+        guard debugInputPlayer == nil else { return nil }
+        return defaultInputDeviceID()
+    }
+
+    private func recordingInputFailure() -> String? {
+#if SPEECH_HELPER_TESTING
+        if let testDependencies { return testDependencies.inputFailure(selectedDevice) }
+#endif
+        guard debugInputPlayer == nil else { return nil }
+        return SpeechRecordingGuard.inputFailure(
+            followsDefault: followsDefaultInput, selectedDevice: selectedDevice,
+            defaultDevice: followsDefaultInput ? recordingDefaultDeviceID() : nil,
+            isAlive: selectedDevice.map(inputDeviceIsAlive) ?? false, engineRunning: audioEngine.isRunning
+        )
+    }
+
+    private func recordingStoppedAutomatically(reason: String) {
+        finishRequested = true
+        stopReason = reason
+        let kind = SpeechRecordingGuard.stopKind(reason: reason)
+        diagnostic("event=recording-stopped reason=\(reason)")
+        emit(["event": "warning", "kind": kind,
+              "message": kind == "recording-limit" ? "録音が 5 分に達したので止めました" : "マイクが切り替わったか応答しなくなったため、録音を止めました"])
+    }
+
+    private func stopObservingRecording() {
+        recordingGuard?.cancel()
+        // tap と競合しないよう guard の参照は終了まで保持する。
+        if let observer = configurationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            configurationObserver = nil
+        }
+        if let listener = defaultInputListener {
+            var address = defaultInputDeviceAddress()
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+            defaultInputListener = nil
+        }
+    }
+
     func finish() {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.terminal, !self.finishRequested else { return }
             self.finishRequested = true
+            self.stopReason = "user-finish"
             if let recognition = self.recognitionSession {
                 recognition.finish()
             } else {
@@ -222,6 +367,7 @@ private final class SpeechSession: @unchecked Sendable {
     }
 
     private func stopRecording() {
+        stopObservingRecording()
         if let debugInputPlayer {
             debugInputPlayer.stop()
             return
@@ -265,6 +411,7 @@ private final class SpeechSession: @unchecked Sendable {
     func cancel() {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.terminal else { return }
+            self.stopReason = "user-cancel"
             if let recognition = self.recognitionSession {
                 recognition.cancel()
             } else {
@@ -287,11 +434,13 @@ private final class SpeechSession: @unchecked Sendable {
     private func close() {
         guard !terminal else { return }
         terminal = true
+        stopObservingRecording()
         earlyFinishDeadline?.cancel()
         debugInputPlayer?.stop()
         if audioEngine.isRunning { audioEngine.stop() }
         removeTap()
         closeDebugDump()
+        diagnostic("event=closed elapsed_ms=\(Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)) reason=\(stopReason)")
         emit(["event": "closed"])
         fflush(stdout)
         exit(0)
@@ -309,12 +458,22 @@ private struct Arguments {
     let locale: Locale
     let engine: SpeechEngine
     let inputDevice: String
+    let toggle: Bool
     let debugInputWavPath: String?
     let debugDumpWavPath: String?
 }
 
 private func parseArguments() -> Arguments {
     var arguments = Array(CommandLine.arguments.dropFirst())
+    let toggle: Bool
+    if let index = arguments.firstIndex(of: "--mode") {
+        guard index + 1 < arguments.count, ["toggle", "pushToTalk"].contains(arguments[index + 1]) else {
+            emit(["event": "error", "kind": "arguments", "message": "--mode は toggle または pushToTalk を指定してください"])
+            exit(2)
+        }
+        toggle = arguments[index + 1] == "toggle"
+        arguments.removeSubrange(index...index + 1)
+    } else { toggle = true }
     let engine: SpeechEngine
     do {
         let selection: String
@@ -366,7 +525,7 @@ private func parseArguments() -> Arguments {
         dumpPath = nil
     }
     let locale = arguments[1] == "system" ? Locale.current : Locale(identifier: arguments[1])
-    return Arguments(locale: locale, engine: engine, inputDevice: arguments[3], debugInputWavPath: wavPath, debugDumpWavPath: dumpPath)
+    return Arguments(locale: locale, engine: engine, inputDevice: arguments[3], toggle: toggle, debugInputWavPath: wavPath, debugDumpWavPath: dumpPath)
 }
 
 private enum InputDeviceError: LocalizedError {
@@ -381,12 +540,13 @@ private enum InputDeviceError: LocalizedError {
     }
 }
 
-private func selectInputDevice(_ uniqueID: String, inputNode: AVAudioInputNode) throws {
+private func selectInputDevice(_ uniqueID: String, inputNode: AVAudioInputNode) throws -> AudioDeviceID {
     guard AVCaptureDevice(uniqueID: uniqueID) != nil,
           let deviceID = coreAudioDeviceID(uniqueID: uniqueID) else {
         throw InputDeviceError.unavailable
     }
     try setInputDevice(deviceID, inputNode: inputNode)
+    return deviceID
 }
 
 private func useDefaultInputDevice(inputNode: AVAudioInputNode) throws {
@@ -406,6 +566,28 @@ private func setInputDevice(_ deviceID: AudioDeviceID, inputNode: AVAudioInputNo
         UInt32(MemoryLayout<AudioDeviceID>.size)
     )
     guard status == noErr else { throw InputDeviceError.audioUnit }
+}
+
+private func defaultInputDeviceAddress() -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+}
+
+private func inputDeviceName(_ device: AudioDeviceID) -> String? {
+    var address = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var name: Unmanaged<CFString>?
+    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name) == noErr else { return nil }
+    return name?.takeUnretainedValue() as String?
+}
+
+private func inputDeviceIsAlive(_ device: AudioDeviceID) -> Bool {
+    var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsAlive,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var alive: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    return AudioObjectGetPropertyData(device, &address, 0, nil, &size, &alive) == noErr && alive != 0
 }
 
 private func defaultInputDeviceID() -> AudioDeviceID? {
@@ -453,9 +635,12 @@ private func coreAudioDeviceID(uniqueID: String) -> AudioDeviceID? {
     return nil
 }
 
+#if SPEECH_HELPER_TESTING
+SpeechHelperTests.main()
+#else
 private let arguments = parseArguments()
 private let session = SpeechSession(
-    locale: arguments.locale, engine: arguments.engine, inputDevice: arguments.inputDevice,
+    locale: arguments.locale, engine: arguments.engine, inputDevice: arguments.inputDevice, toggle: arguments.toggle,
     debugInputWavPath: arguments.debugInputWavPath, debugDumpWavPath: arguments.debugDumpWavPath
 )
 DispatchQueue.global(qos: .userInitiated).async {
@@ -472,3 +657,4 @@ DispatchQueue.global(qos: .userInitiated).async {
 }
 DispatchQueue.main.async { session.authorizeAndStart() }
 RunLoop.main.run()
+#endif

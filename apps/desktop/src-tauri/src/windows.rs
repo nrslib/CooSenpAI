@@ -60,26 +60,7 @@ pub fn configure(app: &mut App) -> tauri::Result<()> {
             }
         }
     });
-    let bubble = create_bubble_window(app)?;
-    let bubble_focus_state = app
-        .try_state::<Arc<DesktopState>>()
-        .map(|state| state.inner().clone());
-    bubble.on_window_event(move |event| {
-        if let WindowEvent::Focused(focused) = event {
-            if let Some(state) = bubble_focus_state.as_ref() {
-                state.ui.input(
-                    crate::ui_events::UiView::Bubble,
-                    crate::ui_events::UiEvent::BubbleFocused(*focused),
-                );
-            }
-        }
-    });
-    bubble.set_focusable(true)?;
-    bubble.set_visible_on_all_workspaces(true)?;
-    configure_bubble_nonactivating_panel(&bubble)?;
-    configure_full_screen_space_behavior(&bubble)?;
-    configure_bubble_mouse_tracking(&bubble)?;
-    bubble.set_ignore_cursor_events(true)?;
+    let bubble = create_bubble_window(app.handle(), "bubble")?;
     crate::window_bubble::position(&bubble)?;
     let thought = create_thought_window(app)?;
     thought.set_focusable(false)?;
@@ -326,8 +307,27 @@ pub(crate) fn dispatch_capture_cancel(state: Arc<DesktopState>) {
         });
 }
 
-pub(crate) fn create_bubble_window(app: &App) -> tauri::Result<tauri::WebviewWindow> {
-    let config = app
+pub(crate) fn create_bubble_window(
+    app: &AppHandle,
+    label: &str,
+) -> tauri::Result<tauri::WebviewWindow> {
+    let bubble = build_bubble_window(app, label)?;
+    if let Err(error) = configure_bubble_window(&bubble) {
+        if let Err(close_error) = bubble.destroy() {
+            return Err(tauri::Error::Anyhow(anyhow::anyhow!(
+                "{error}; {close_error}"
+            )));
+        }
+        return Err(error);
+    }
+    Ok(bubble)
+}
+
+pub(crate) fn build_bubble_window(
+    app: &AppHandle,
+    label: &str,
+) -> tauri::Result<tauri::WebviewWindow> {
+    let mut config = app
         .config()
         .app
         .windows
@@ -335,7 +335,8 @@ pub(crate) fn create_bubble_window(app: &App) -> tauri::Result<tauri::WebviewWin
         .find(|config| config.label == "bubble")
         .cloned()
         .ok_or(tauri::Error::WindowNotFound)?;
-    WebviewWindowBuilder::from_config(app.handle(), &config)?
+    config.label = label.to_owned();
+    WebviewWindowBuilder::from_config(app, &config)?
         .on_page_load(|window, payload| {
             let phase = match payload.event() {
                 PageLoadEvent::Started => "開始",
@@ -354,17 +355,67 @@ pub(crate) fn create_bubble_window(app: &App) -> tauri::Result<tauri::WebviewWin
         .build()
 }
 
+pub(crate) fn configure_bubble_window(bubble: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let app = bubble.app_handle().clone();
+    let label = bubble.label().to_owned();
+    let bubble_focus_state = app
+        .try_state::<Arc<DesktopState>>()
+        .map(|state| state.inner().clone());
+    bubble.on_window_event(move |event| {
+        let Some(state) = bubble_focus_state.as_ref() else {
+            return;
+        };
+        let event = match event {
+            WindowEvent::Focused(focused) => crate::ui_events::UiEvent::BubbleFocused(*focused),
+            WindowEvent::Destroyed => crate::ui_events::UiEvent::BubbleWindowRemoved(label.clone()),
+            _ => return,
+        };
+        state.ui.input(crate::ui_events::UiView::Bubble, event);
+    });
+    bubble.set_focusable(true)?;
+    configure_bubble_nonactivating_panel(bubble)?;
+    configure_bubble_mouse_tracking(bubble)?;
+    bubble.set_ignore_cursor_events(true)?;
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn configure_bubble_nonactivating_panel(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use objc2::MainThreadMarker;
     use objc2_app_kit::NSPanel;
 
+    MainThreadMarker::new().ok_or_else(|| {
+        tauri::Error::Io(std::io::Error::other(
+            "吹き出しパネルの設定にはメインスレッドが必要です",
+        ))
+    })?;
     let native_window = window.ns_window()?;
     crate::platform::convert_to_nonactivating_panel(native_window)
         .map_err(|error| tauri::Error::Io(std::io::Error::other(error)))?;
     // SAFETY: convert_to_nonactivating_panel replaces the native class with an NSPanel subclass.
     let panel: &NSPanel = unsafe { &*native_window.cast() };
+    panel.setHidesOnDeactivate(false);
+    // Replace the mask because Primary and Auxiliary conflict with CanJoinAllApplications.
+    panel.setCollectionBehavior(bubble_collection_behavior());
     panel.setBecomesKeyOnlyIfNeeded(true);
+    if let Some(state) = window.app_handle().try_state::<Arc<DesktopState>>() {
+        let _ = state.logger.write(
+            "INFO",
+            &format!(
+                "吹き出しパネルを設定しました: collectionBehavior={:#x} hidesOnDeactivate={}",
+                panel.collectionBehavior().bits(),
+                panel.hidesOnDeactivate()
+            ),
+        );
+    }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn bubble_collection_behavior() -> objc2_app_kit::NSWindowCollectionBehavior {
+    use objc2_app_kit::NSWindowCollectionBehavior as Behavior;
+
+    Behavior::CanJoinAllSpaces | Behavior::FullScreenAuxiliary | Behavior::CanJoinAllApplications
 }
 
 #[cfg(not(target_os = "macos"))]

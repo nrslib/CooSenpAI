@@ -221,6 +221,8 @@ pub enum TextKey {
     SpeechLocaleUnavailable,
     SpeechOnDeviceUnsupported,
     SpeechInputDeviceUnavailable,
+    SpeechInputStopped,
+    SpeechRecordingLimit,
     SpeechInputDeviceListFailed,
     SpeechInputDeviceListFallback,
     SpeechKeyStateFailed,
@@ -1117,6 +1119,10 @@ pub fn text(key: TextKey, locale: Locale) -> &'static str {
         (TextKey::SpeechOnDeviceUnsupported, Locale::En) => {
             "On-device Speech Recognition is unavailable for this locale."
         }
+        (TextKey::SpeechInputStopped, Locale::Ja) => "マイクが切り替わったか応答しなくなったため、録音を止めました",
+        (TextKey::SpeechInputStopped, Locale::En) => "Recording stopped because the microphone changed or stopped responding.",
+        (TextKey::SpeechRecordingLimit, Locale::Ja) => "録音が 5 分に達したので止めました",
+        (TextKey::SpeechRecordingLimit, Locale::En) => "Recording stopped after reaching 5 minutes.",
         (TextKey::SpeechInputDeviceUnavailable, Locale::Ja) => "音声入力デバイスを利用できません",
         (TextKey::SpeechInputDeviceUnavailable, Locale::En) => "The voice input device is unavailable.",
         (TextKey::SpeechInputDeviceListFailed, Locale::Ja) => "マイク一覧を取得できません",
@@ -1988,6 +1994,8 @@ pub fn localize_audio_message(kind: &str, message: &str, locale: Locale) -> Stri
         }
     }
     let key = match kind {
+        "input-device-stopped" | "recording-stopped" => Some(TextKey::SpeechInputStopped),
+        "recording-limit" => Some(TextKey::SpeechRecordingLimit),
         "system-audio-permission" => Some(TextKey::AudioSystemPermissionRequired),
         "system-audio" => Some(TextKey::AudioSystemFailed),
         "system-audio-device" => Some(TextKey::AudioSystemDeviceUnavailable),
