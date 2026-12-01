@@ -220,7 +220,11 @@ pub(super) fn bubble_delivery_decision(
     input_active: bool,
     main_focused: bool,
 ) -> BubbleDeliveryDecision {
-    if message_kind != "chat" && input_active {
+    main_window_delivery_decision(input_active && message_kind != "chat", main_focused)
+}
+
+fn main_window_delivery_decision(input_active: bool, main_focused: bool) -> BubbleDeliveryDecision {
+    if main_focused && input_active {
         BubbleDeliveryDecision::SuppressUnread
     } else if main_focused {
         BubbleDeliveryDecision::SuppressRead
@@ -236,5 +240,7 @@ pub(super) fn should_show_thought_bubble(
     main_visible: bool,
     main_on_active_space: bool,
 ) -> bool {
-    enabled && !input_active && !main_focused && !(main_visible && main_on_active_space)
+    enabled
+        && main_window_delivery_decision(input_active, main_focused) == BubbleDeliveryDecision::Show
+        && !(main_visible && main_on_active_space)
 }
