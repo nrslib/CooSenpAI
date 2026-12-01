@@ -186,7 +186,11 @@ export interface ObserverConfig {
   readonly hearing: ObserverProfile;
 }
 
-export const ASSERTIVENESS_LEVELS = ["low", "normal", "high", "presentation"] as const;
+export const ASSERTIVENESS_GROUPS = {
+  basic: ["low", "normal", "high"],
+  modes: ["presentation", "meeting"],
+} as const;
+export const ASSERTIVENESS_LEVELS = [...ASSERTIVENESS_GROUPS.basic, ...ASSERTIVENESS_GROUPS.modes] as const;
 export type Assertiveness = (typeof ASSERTIVENESS_LEVELS)[number];
 
 export interface CompanionConfig {

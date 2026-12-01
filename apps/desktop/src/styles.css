@@ -99,6 +99,11 @@ h1, h2, h3, h4, p { margin: 0; }
 .assertiveness-temporary-note { grid-column: 1 / -1; color: var(--muted); font-size: 11px; text-align: center; }
 .assertiveness-chips button { padding: 5px 4px; color: var(--muted); background: var(--surface-raised); border: 1px solid var(--line); border-radius: 999px; font-size: 11px; }
 .assertiveness-chips button[aria-pressed="true"] { color: var(--text); background: var(--accent-soft); border-color: var(--accent); }
+.assertiveness-mode-picker > button { width: 100%; height: 100%; white-space: nowrap; }
+/* Keep the menu relative to the viewport so the status section does not clip it. */
+.assertiveness-mode-menu { position: fixed; top: 0; left: 0; z-index: 10; display: grid; align-content: start; gap: 4px; width: max-content; padding: 5px; overflow: auto; background: var(--surface-raised); border: 1px solid var(--line); border-radius: 8px; }
+.assertiveness-mode-menu button { border-radius: 4px; padding: 7px 10px; text-align: left; overflow-wrap: anywhere; }
+.assertiveness-mode-menu button[aria-checked="true"] { color: var(--text); background: var(--accent-soft); border-color: var(--accent); }
 @keyframes drawer-in { from { opacity: 0; transform: translateY(-4px); } }
 
 .status-banner { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 10px; margin: 9px 12px 0; padding: 9px 11px; border: 1px solid currentColor; border-radius: var(--radius-control); font-size: 12px; line-height: 1.4; }
