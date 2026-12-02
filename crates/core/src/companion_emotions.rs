@@ -147,6 +147,13 @@ impl CompanionEmotions {
 }
 
 impl super::CompanionAgent {
+    pub(crate) fn retain_emotion_state(&mut self, previous: &super::user::UserMessagePreparer) {
+        if matches!((&self.storage, &previous.storage), (Some(next), Some(current)) if next.cursor_path == current.cursor_path)
+        {
+            self.emotions = previous.emotions.clone();
+        }
+    }
+
     pub(crate) fn synchronize_emotions(&self) -> Result<(), super::CompanionError> {
         self.emotions
             .configure(self.storage.as_ref(), self.config.emotions_enabled)?;

@@ -170,10 +170,6 @@ impl RuntimeHandle {
         self.quiesce_inner(false, false).await
     }
 
-    pub async fn quiesce_for_config_update(&self) -> Result<u64, RuntimeError> {
-        self.quiesce_inner(false, true).await
-    }
-
     pub async fn quiesce_for_conversation_reset(&self) -> Result<u64, RuntimeError> {
         self.quiesce_inner(true, false).await
     }
@@ -224,21 +220,12 @@ impl RuntimeHandle {
         conversation_generation: u64,
     ) -> Result<String, RuntimeError> {
         self.ensure_open()?;
-        if !self.config().work.proactive_offers_enabled {
-            return Err(RuntimeError::Factory("作業の申し出が無効です".to_owned()));
-        }
-        let preparer = self
-            .user_preparer
-            .read()
-            .map_err(|_| RuntimeError::CompanionUnavailable)?
-            .clone()
-            .ok_or(RuntimeError::CompanionUnavailable)?;
         let input = {
             let _turn_commit_guard = self
                 .turn_commit_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            preparer
+            self.work_offer_preparer()?
                 .accept_work_offer(&offer_id, conversation_generation)
                 .map_err(RuntimeError::from)?
         };
@@ -264,21 +251,12 @@ impl RuntimeHandle {
         conversation_generation: u64,
     ) -> Result<(), RuntimeError> {
         self.ensure_open()?;
-        if !self.config().work.proactive_offers_enabled {
-            return Err(RuntimeError::Factory("作業の申し出が無効です".to_owned()));
-        }
-        let preparer = self
-            .user_preparer
-            .read()
-            .map_err(|_| RuntimeError::CompanionUnavailable)?
-            .clone()
-            .ok_or(RuntimeError::CompanionUnavailable)?;
         {
             let _turn_commit_guard = self
                 .turn_commit_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            preparer
+            self.work_offer_preparer()?
                 .decline_work_offer(&offer_id, conversation_generation)
                 .map_err(RuntimeError::from)?;
         }
@@ -288,6 +266,19 @@ impl RuntimeHandle {
             .await
             .map_err(|_| RuntimeError::Closed)?;
         result.await.map_err(|_| RuntimeError::ResponseDropped)?
+    }
+
+    fn work_offer_preparer(
+        &self,
+    ) -> Result<crate::companion::user::UserMessagePreparer, RuntimeError> {
+        if !self.config().work.proactive_offers_enabled {
+            return Err(RuntimeError::Factory("作業の申し出が無効です".to_owned()));
+        }
+        self.user_preparer
+            .read()
+            .map_err(|_| RuntimeError::CompanionUnavailable)?
+            .clone()
+            .ok_or(RuntimeError::CompanionUnavailable)
     }
 
     pub async fn enqueue_user_message(

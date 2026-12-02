@@ -8,6 +8,7 @@ use super::tutorial_notice_effects::{
 use super::*;
 use crate::bubbles;
 use crate::tutorial_notice;
+use coosenpai_core::config::invalidates_running_operations;
 use coosenpai_core::conversation_archive::{archive_conversation, reset_conversation};
 use coosenpai_core::locale::{text, Locale, TextKey};
 use coosenpai_core::onboarding::{TutorialPlaceholders, TutorialProvider, TutorialStep};
@@ -46,22 +47,24 @@ impl TutorialFinishEntry {
     }
 }
 
-impl DesktopState {
-    pub(crate) async fn prepare_config_for_current_mode(
-        &self,
+impl PreparedConfigRuntime {
+    pub(super) async fn prepare(
+        runtime: &RuntimeHandle,
+        factory: &DesktopRuntimeFactory,
+        tutorial: &Mutex<crate::tutorial::TutorialController>,
         config: &Config,
         context_notice: Option<String>,
-    ) -> Result<PreparedConfigRuntime, ConfigCommitError> {
-        let current_config = self.runtime.config();
+    ) -> Result<Self, ConfigCommitError> {
+        let current_config = runtime.config();
         let language_changed = current_config.ui.language != config.ui.language;
         let tutorial_provider = {
-            let tutorial = self.tutorial.lock().await;
+            let tutorial = tutorial.lock().await;
             tutorial
                 .state()
                 .tutorial_active()
                 .then(|| {
                     if language_changed {
-                        Some(self.factory.tutorial_provider_for_locale(
+                        Some(factory.tutorial_provider_for_locale(
                             super::tutorial_state::tutorial_placeholders(config),
                             Locale::from_config(&config.ui.language),
                         ))
@@ -73,49 +76,43 @@ impl DesktopState {
                 .transpose()?
         };
         let runtime = match tutorial_provider {
-            Some(provider) => PreparedConfigRuntime::Tutorial {
-                agents: self
-                    .factory
-                    .build_tutorial_agents(config, provider.clone())?,
+            Some(provider) => Self::Tutorial {
+                agents: factory.build_tutorial_agents(config, provider.clone())?,
                 provider: language_changed.then_some(provider),
             },
-            None => PreparedConfigRuntime::Production {
-                agents: self
-                    .factory
-                    .build_candidate_with_notice(config, context_notice)
+            None => Self::Production {
+                agents: factory
+                    // The shared bridge can terminate pending calls when its environment changes.
+                    .build_candidate_with_notice(
+                        config,
+                        context_notice,
+                        invalidates_running_operations(&current_config, config),
+                    )
                     .await?,
             },
         };
         Ok(runtime)
     }
 
-    pub(crate) async fn apply_prepared_config(
-        &self,
+    pub(super) async fn apply(
+        self,
+        runtime: &RuntimeHandle,
+        tutorial: &Mutex<crate::tutorial::TutorialController>,
         config: Config,
-        invalidates_operations: bool,
-        prepared: PreparedConfigRuntime,
     ) -> Result<(), ConfigCommitError> {
-        let provider = match &prepared {
-            PreparedConfigRuntime::Tutorial { provider, .. } => provider.clone(),
-            PreparedConfigRuntime::Production { .. } => None,
+        let (agents, provider) = match self {
+            Self::Tutorial { agents, provider } => (agents, provider),
+            Self::Production { agents } => (agents, None),
         };
-        let agents = match prepared {
-            PreparedConfigRuntime::Tutorial { agents, .. }
-            | PreparedConfigRuntime::Production { agents } => agents,
-        };
-        if invalidates_operations {
-            self.runtime.replace_config(config, agents).await?;
-        } else {
-            self.runtime
-                .replace_config_when_idle(config, agents)
-                .await?;
-        }
+        runtime.replace_config(config, agents).await?;
         if let Some(provider) = provider {
-            self.tutorial.lock().await.replace_provider(provider);
+            tutorial.lock().await.replace_provider(provider);
         }
         Ok(())
     }
+}
 
+impl DesktopState {
     pub(super) async fn start_tutorial(self: &Arc<Self>) -> Result<(), ConfigCommitError> {
         let transaction = self.config_update.begin().await;
         self.stop_watch_internal(true).await;

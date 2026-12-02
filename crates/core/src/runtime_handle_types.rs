@@ -42,11 +42,6 @@ pub(super) enum ControlCommand {
         config: Option<Box<Config>>,
         response: oneshot::Sender<Result<u64, RuntimeError>>,
     },
-    ReplaceConfigWhenIdle {
-        config: Box<Config>,
-        agents: Box<RuntimeAgents>,
-        response: oneshot::Sender<Result<u64, RuntimeError>>,
-    },
     ConsolidateMemory {
         period: String,
         response: oneshot::Sender<Result<u64, RuntimeError>>,
@@ -136,6 +131,25 @@ pub(super) enum PriorityCommand {
 }
 
 impl PriorityCommand {
+    pub(super) fn config_update(&self) -> Option<&Config> {
+        match self {
+            Self::UpdateConfig { config, .. }
+            | Self::UpdateConfigWithoutFactory { config, .. }
+            | Self::ReplaceConfig { config, .. } => Some(config),
+            _ => None,
+        }
+    }
+
+    pub(super) fn reject_config_update(self, error: RuntimeError) {
+        let response = match self {
+            Self::UpdateConfig { response, .. }
+            | Self::UpdateConfigWithoutFactory { response, .. }
+            | Self::ReplaceConfig { response, .. } => response,
+            _ => unreachable!("only config update commands are validated"),
+        };
+        let _ = response.send(Err(error));
+    }
+
     pub(super) fn cancellation_reason(&self) -> &'static str {
         match self {
             Self::ResetCompanionEmotions { .. } => "emotion-reset",

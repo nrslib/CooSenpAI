@@ -1619,21 +1619,29 @@ final class HearingSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 )
             )
         case let .error(kind, message):
+            sourceLock.lock()
             _ = recognitionStates.markSessionTerminal(source: source, generation: generation)
+            let closeReason = recognitionStates.closeReason(for: source)
+            sourceLock.unlock()
             if kind == "no-speech" {
-                recordNoSpeechRestart(for: source)
-                let restartDecision = recordRecognitionRestart(for: source)
+                let restartDecision: RecognitionRestartDecision?
+                if closeReason == .music {
+                    restartDecision = nil
+                } else {
+                    recordNoSpeechRestart(for: source)
+                    restartDecision = recordRecognitionRestart(for: source)
+                }
                 completeRecognitionSession(
                     for: source,
                     generation: generation,
                     outcome: .noSpeech
                 )
-                if restartDecision?.thresholdReached == true {
+                if let restartDecision, restartDecision.thresholdReached {
                     disableSource(
                         source,
                         kind: "recognition-" + source.rawValue,
                         message: "音声認識の再開が異常に繰り返されています: recentRestarts="
-                            + String(restartDecision?.recentCount ?? 0)
+                            + String(restartDecision.recentCount)
                             + " windowSeconds=60"
                     )
                 }
@@ -3901,7 +3909,7 @@ final class HearingSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         return true
     }
 
-    private func audioStatsSnapshot(resetVolume: Bool) -> AudioStatsSnapshot {
+    func audioStatsSnapshot(resetVolume: Bool) -> AudioStatsSnapshot {
         sourceLock.lock()
         let snapshot = AudioStatsSnapshot(
             microphone: microphoneStats,

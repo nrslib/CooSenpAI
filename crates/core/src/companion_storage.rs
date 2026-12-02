@@ -241,6 +241,9 @@ impl Drop for PendingFrameContextChange {
 }
 
 impl CompanionStorage {
+    pub(crate) fn judge_feedback_store_path(&self) -> PathBuf {
+        self.state_directory.join("judge-feedback.json")
+    }
     pub fn from_paths(paths: &ConfigPaths, retention_days: u64) -> Self {
         Self {
             state_directory: paths.state.clone(),

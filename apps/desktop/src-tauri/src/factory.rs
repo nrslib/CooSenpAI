@@ -690,13 +690,14 @@ impl DesktopRuntimeFactory {
         &self,
         config: &Config,
     ) -> Result<RuntimeAgents, DesktopFactoryError> {
-        self.build_candidate_with_notice(config, None).await
+        self.build_candidate_with_notice(config, None, true).await
     }
 
     pub async fn build_candidate_with_notice(
         &self,
         config: &Config,
         notice: Option<String>,
+        refresh_bridge_environment: bool,
     ) -> Result<RuntimeAgents, DesktopFactoryError> {
         self.prepare_connectome_resolution(config.clone())
             .await
@@ -717,8 +718,10 @@ impl DesktopRuntimeFactory {
             self.validate_node(&path_value, "companion", self.cancellation.child_token())
                 .await?;
         }
-        self.refresh_bridge_environment_for_path(&path_value)
-            .await?;
+        if refresh_bridge_environment {
+            self.refresh_bridge_environment_for_path(&path_value)
+                .await?;
+        }
         let observer_provider = self.provider(
             "observer.vision",
             &config.observer.vision.provider,
@@ -869,73 +872,6 @@ impl DesktopRuntimeFactory {
             });
         }
         Ok(values)
-    }
-
-    pub async fn build_companion_candidate(
-        &self,
-        config: &Config,
-    ) -> Result<CompanionAgent, DesktopFactoryError> {
-        self.build_companion_candidate_with_notice(config, None)
-            .await
-    }
-
-    pub async fn build_companion_candidate_with_notice(
-        &self,
-        config: &Config,
-        notice: Option<String>,
-    ) -> Result<CompanionAgent, DesktopFactoryError> {
-        if self.cancellation.is_cancelled() {
-            return Err(DesktopFactoryError::new(
-                "config",
-                text(TextKey::FactoryShutdown, Locale::Ja),
-            ));
-        }
-        let path_value =
-            coosenpai_core::provider::resolve_login_shell_path(self.cancellation.child_token())
-                .await;
-        if config.companion.provider != ProviderName::Mock.as_str() {
-            self.validate_node(&path_value, "companion", self.cancellation.child_token())
-                .await?;
-        }
-        self.refresh_bridge_environment_for_path(&path_value)
-            .await?;
-        let provider = self.provider(
-            "companion",
-            &config.companion.provider,
-            config.companion.executable.as_deref(),
-            &path_value,
-            None,
-        )?;
-        let agent = CompanionAgent::with_persona_profile(
-            provider,
-            config.companion.clone(),
-            self.persona(&config.companion.persona)?,
-            None,
-            DeliveryOwnership::Owner,
-        )
-        .with_locale(Locale::from_config(&config.ui.language))
-        .with_temporary_assertiveness(self.temporary_assertiveness.clone())
-        .with_storage(&self.paths, config.retention.conversation_days)
-        .with_incoming_mailbox(self.incoming.clone())
-        .with_outgoing_mailboxes(self.outgoing.clone())
-        .with_logger(self.logger.clone())
-        .with_memory_context(MemoryContext::new(
-            self.paths.clone(),
-            config.memory.clone(),
-        ));
-        let agent = match self.attachment_ocr(config) {
-            Some(ocr) => agent.with_attachment_ocr(ocr),
-            None => agent,
-        };
-        let agent = if config.debug.enabled {
-            agent.with_debug_store(DebugStore::from_paths(&self.paths))
-        } else {
-            agent
-        };
-        Ok(match notice {
-            Some(notice) => agent.with_context_notice(notice),
-            None => agent,
-        })
     }
 }
 
@@ -1088,6 +1024,12 @@ impl RuntimeFactory for DesktopRuntimeFactory {
 
     async fn build(&self, config: &Config) -> Result<RuntimeAgents, String> {
         self.build_candidate(config)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn build_preserving_operations(&self, config: &Config) -> Result<RuntimeAgents, String> {
+        self.build_candidate_with_notice(config, None, false)
             .await
             .map_err(|error| error.to_string())
     }

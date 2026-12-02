@@ -243,6 +243,7 @@ pub struct CompanionAgent {
     work_executor: Option<Arc<dyn crate::work::ChatWorkExecutor>>,
     work_offer_store: Option<crate::work::WorkOfferStore>,
     proactive_work_offers_enabled: bool,
+    work_offer_publication: CancellationToken,
     conversation_pruning_enabled: bool,
     temporary_assertiveness: TemporaryAssertiveness,
     proactive_not_before: Option<chrono::DateTime<chrono::Utc>>,
@@ -321,6 +322,7 @@ impl CompanionAgent {
             work_executor: None,
             work_offer_store: None,
             proactive_work_offers_enabled: false,
+            work_offer_publication: CancellationToken::new(),
             conversation_pruning_enabled: true,
             temporary_assertiveness: TemporaryAssertiveness::default(),
             proactive_not_before: None,
@@ -561,7 +563,7 @@ impl CompanionAgent {
     pub(crate) fn judge_feedback_store_path(&self) -> Option<PathBuf> {
         self.storage
             .as_ref()
-            .map(|storage| storage.state_directory.join("judge-feedback.json"))
+            .map(CompanionStorage::judge_feedback_store_path)
     }
 
     fn observation_log_directory(&self) -> Result<Option<String>, CompanionError> {
@@ -949,9 +951,12 @@ impl CompanionAgent {
 
     pub(crate) fn commit_proactive_candidate_if_current(
         &mut self,
-        candidate: CompanionCallOutcome,
+        mut candidate: CompanionCallOutcome,
         expected_user_epoch: u64,
     ) -> ProactiveCommitCandidateResult {
+        if self.work_offer_publication.is_cancelled() {
+            candidate.response.work_offer = None;
+        }
         let turn_id = Uuid::new_v4().to_string();
         let mut target_ids = Vec::new();
         for observation in candidate

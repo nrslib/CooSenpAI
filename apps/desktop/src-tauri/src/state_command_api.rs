@@ -1,5 +1,5 @@
 use super::*;
-use crate::command_guard::CommandContext;
+use crate::command_guard::{CommandContext, DesktopCommand};
 use crate::config_update::ConfigUpdateOutcome;
 use coosenpai_core::onboarding::TutorialStep;
 use coosenpai_core::state::ObservationRecord;
@@ -104,10 +104,11 @@ impl DesktopState {
 
     pub(crate) async fn command_switch_persona(
         self: &Arc<Self>,
-        _permit: &CommandContext,
+        permit: &CommandContext,
         persona: String,
     ) -> Result<Config, ConfigCommitError> {
-        self.switch_persona_raw(persona).await
+        self.switch_persona_raw(persona, permit.command() == DesktopCommand::PersonaSave)
+            .await
     }
 
     pub(crate) async fn command_switch_persona_during_setup(

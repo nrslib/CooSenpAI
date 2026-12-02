@@ -216,6 +216,39 @@ pub fn audio_config_is_only_difference(current: &Config, next: &Config) -> bool 
     comparable == *next
 }
 
+pub fn work_config_is_only_difference(current: &Config, next: &Config) -> bool {
+    let mut comparable = current.clone();
+    comparable.work = next.work.clone();
+    comparable.revision = next.revision;
+    comparable == *next
+}
+
+pub fn invalidates_running_operations(current: &Config, next: &Config) -> bool {
+    (current.work != next.work && !work_config_is_only_difference(current, next))
+        || watch_runtime_settings_changed(current, next)
+        || current
+            .capture
+            .allowlist
+            .effective_scope_changed(&next.capture.allowlist)
+        || current.ui.language != next.ui.language
+        || current.observer != next.observer
+        || current.companion.provider != next.companion.provider
+        || current.companion.model != next.companion.model
+        || current.companion.effort != next.companion.effort
+        || current.companion.fast_mode != next.companion.fast_mode
+        || current.companion.executable != next.companion.executable
+        || current.memory.enabled != next.memory.enabled
+        || current.memory.provider_consent != next.memory.provider_consent
+}
+
+fn watch_runtime_settings_changed(current: &Config, next: &Config) -> bool {
+    let mut current_watch = current.watch.clone();
+    let mut next_watch = next.watch.clone();
+    current_watch.enabled = false;
+    next_watch.enabled = false;
+    current_watch != next_watch
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VoiceOutputConfig {

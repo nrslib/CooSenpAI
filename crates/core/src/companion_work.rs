@@ -30,19 +30,16 @@ impl CompanionAgent {
     }
 
     pub(crate) fn with_proactive_work_offers_enabled(mut self, enabled: bool) -> Self {
-        self.proactive_work_offers_enabled = enabled;
+        self.set_proactive_work_offers_enabled(enabled);
         self
     }
 
-    pub(crate) fn set_proactive_work_offers_enabled(
-        &mut self,
-        enabled: bool,
-    ) -> Result<(), CompanionError> {
+    pub(crate) fn set_proactive_work_offers_enabled(&mut self, enabled: bool) {
         self.proactive_work_offers_enabled = enabled;
-        if !enabled {
-            self.invalidate_work_offers(false)?;
-        }
-        Ok(())
+    }
+
+    pub(crate) fn set_work_offer_publication(&mut self, publication: CancellationToken) {
+        self.work_offer_publication = publication;
     }
 
     pub(crate) fn work_offers_eligible(&self) -> bool {

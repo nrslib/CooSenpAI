@@ -175,22 +175,6 @@ impl RuntimeActor {
                     .replace_companion_config(*companion, config.map(|value| *value))
                     .await;
                 if result.is_ok() {
-                    self.operation_cancellation
-                        .cancel_current_for_config_update();
-                    self.operation_cancellation.renew();
-                    self.publish_config(config_tx);
-                }
-                let _ = response.send(result);
-                self.publish(snapshot_tx);
-                StartResult::Completed
-            }
-            ControlCommand::ReplaceConfigWhenIdle {
-                config,
-                agents,
-                response,
-            } => {
-                let result = self.replace_config(*config, *agents).await;
-                if result.is_ok() {
                     self.publish_config(config_tx);
                 }
                 let _ = response.send(result);

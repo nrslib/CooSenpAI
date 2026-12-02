@@ -137,8 +137,6 @@ pub(crate) enum SnapshotEvent {
         status: crate::connectome::ConnectomeStatus,
     },
     ConnectomeDownload(crate::connectome_download::DownloadView),
-    CompanionStopped,
-    CompanionReconfigured(coosenpai_core::config::Config),
     CompanionFailed(coosenpai_core::runtime::RuntimeLastError),
     AvatarRefresh,
     SpeakerDirectoryChanged,
@@ -562,15 +560,6 @@ impl SnapshotPresenter {
                 }
             }
             SnapshotEvent::ConnectomeDownload(view) => snapshot.connectome_download = view,
-            SnapshotEvent::CompanionStopped => {
-                snapshot.companion.phase = crate::snapshot::CompanionViewPhase::Idle
-            }
-            SnapshotEvent::CompanionReconfigured(config) => {
-                if snapshot.apply_config(config) {
-                    self.stopped_observer_execution_id = None;
-                    snapshot.companion.phase = crate::snapshot::CompanionViewPhase::Idle;
-                }
-            }
             SnapshotEvent::CompanionFailed(error) => {
                 snapshot.last_error = Some(error);
                 snapshot.companion.ready = false;
@@ -788,12 +777,10 @@ impl SnapshotEvent {
             | Self::TemporaryExpired(_)
             | Self::TemporaryCleared { .. } => "TemporaryAssertiveness",
             Self::Shortcut(_) => "Shortcut",
-            Self::ConfigLoaded(_) | Self::ConfigSaved(_) | Self::CompanionReconfigured(_) => {
-                "Config"
-            }
+            Self::ConfigLoaded(_) | Self::ConfigSaved(_) => "Config",
             Self::ConnectomeStatus { .. } => "ConnectomeStatus",
             Self::ConnectomeDownload(_) => "ConnectomeDownload",
-            Self::CompanionStopped | Self::CompanionFailed(_) => "Companion",
+            Self::CompanionFailed(_) => "Companion",
             Self::AvatarRefresh | Self::AvatarLoaded { .. } => "Avatar",
             Self::SpeechDevicesLoaded(_) => "SpeechDevices",
             Self::OutputDevicesLoaded { .. } => "OutputDevices",

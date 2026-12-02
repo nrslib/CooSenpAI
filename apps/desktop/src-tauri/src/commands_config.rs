@@ -1,7 +1,8 @@
 use crate::command_guard::DesktopCommand;
 use crate::commands::{authorize_window, CommandOrigin, IpcError, IpcResult, TauriIpcResult};
 use coosenpai_core::config::{
-    load_config, parse_config, Config, ConfigError, ConfigValidationIssue, NUMERIC_CONFIG_PATHS,
+    invalidates_running_operations, load_config, parse_config, Config, ConfigError,
+    ConfigValidationIssue, NUMERIC_CONFIG_PATHS,
 };
 use coosenpai_core::locale::Locale;
 use serde::Serialize;
@@ -171,32 +172,6 @@ pub(crate) fn validate_work_config_change(
     Ok(())
 }
 
-pub(crate) fn invalidates_running_operations(current: &Config, next: &Config) -> bool {
-    (current.work != next.work && !work_config_is_only_difference(current, next))
-        || watch_runtime_settings_changed(current, next)
-        || current
-            .capture
-            .allowlist
-            .effective_scope_changed(&next.capture.allowlist)
-        || current.ui.language != next.ui.language
-        || current.observer != next.observer
-        || current.companion.provider != next.companion.provider
-        || current.companion.model != next.companion.model
-        || current.companion.effort != next.companion.effort
-        || current.companion.fast_mode != next.companion.fast_mode
-        || current.companion.executable != next.companion.executable
-        || current.memory.enabled != next.memory.enabled
-        || current.memory.provider_consent != next.memory.provider_consent
-}
-
-fn watch_runtime_settings_changed(current: &Config, next: &Config) -> bool {
-    let mut current_watch = current.watch.clone();
-    let mut next_watch = next.watch.clone();
-    current_watch.enabled = false;
-    next_watch.enabled = false;
-    current_watch != next_watch
-}
-
 pub(super) fn config_failure_for_locale<T: Serialize>(
     error: ConfigError,
     locale: Locale,
@@ -214,12 +189,4 @@ pub(super) fn config_failure_for_locale<T: Serialize>(
             issues,
         },
     }
-}
-
-/// 承認方式と許可ルートだけの変更は runtime を再構築せず、進行中の作業を中断しない。
-pub(crate) fn work_config_is_only_difference(current: &Config, next: &Config) -> bool {
-    let mut comparable = current.clone();
-    comparable.work = next.work.clone();
-    comparable.revision = next.revision;
-    comparable == *next
 }

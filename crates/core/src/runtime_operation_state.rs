@@ -129,10 +129,6 @@ impl OperationCancellation {
         self.cancel_lane_with_reason(lane, OperationCancellationReason::Other);
     }
 
-    pub(super) fn cancel_lane_for_config_update(&self, lane: OperationLane) {
-        self.cancel_lane_with_reason(lane, OperationCancellationReason::ConfigUpdate);
-    }
-
     pub(super) fn renew(&self) {
         self.with_state(|state| {
             state.observer.token.cancel();
@@ -274,6 +270,7 @@ pub(super) struct RunningOperation {
     pub(super) relay_stop: Option<CancellationToken>,
     pub(super) reply: OperationReply,
     pub(super) task: JoinHandle<Box<OperationOutcome>>,
+    pub(super) agents_replaced: bool,
     pub(super) operation_input_ids: Vec<String>,
     user_append: Option<UserAppendControl>,
     kind: RunningOperationKind,
@@ -299,6 +296,7 @@ pub(super) struct UserAppendControl {
     pub(super) dispatch_seq: u64,
     pub(super) sender: tokio::sync::mpsc::UnboundedSender<crate::provider::ProviderMidTurnInput>,
     pub(super) provider: Arc<dyn crate::provider::ProviderClient>,
+    pub(super) preparer: crate::companion::user::UserMessagePreparer,
     pub(super) restart_requested: bool,
 }
 
@@ -372,6 +370,7 @@ impl RunningOperation {
             relay_stop: None,
             reply,
             task,
+            agents_replaced: false,
             operation_input_ids: Vec::new(),
             user_append: None,
             kind: RunningOperationKind::Other,
@@ -391,6 +390,7 @@ impl RunningOperation {
             relay_stop: Some(relay_stop),
             reply,
             task,
+            agents_replaced: false,
             operation_input_ids: Vec::new(),
             user_append: None,
             kind: RunningOperationKind::Observer,
@@ -409,6 +409,7 @@ impl RunningOperation {
             relay_stop,
             reply,
             task,
+            agents_replaced: false,
             operation_input_ids: Vec::new(),
             user_append: None,
             kind: RunningOperationKind::ProactiveCompanion,
@@ -428,6 +429,7 @@ impl RunningOperation {
             relay_stop: None,
             reply,
             task,
+            agents_replaced: false,
             operation_input_ids,
             user_append,
             kind: RunningOperationKind::User,
@@ -483,14 +485,14 @@ impl RunningOperation {
 
     pub(super) fn append_pending_inputs(
         &mut self,
-        pending: Vec<crate::companion_storage::PendingUserMessage>,
-        preparer: &crate::companion::user::UserMessagePreparer,
         mut dispatched: impl FnMut(&[String]),
     ) -> Result<AppendPendingResult, CompanionError> {
         let Some(control) = self.user_append.as_mut() else {
             return Ok(AppendPendingResult::NotUser);
         };
-        let additional = pending
+        let preparer = &control.preparer;
+        let additional = preparer
+            .pending_messages()?
             .into_iter()
             .filter(|input| !control.tracked_input_ids.contains(&input.id))
             .collect::<Vec<_>>();

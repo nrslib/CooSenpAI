@@ -7,29 +7,49 @@ pub fn empty_runtime(config: Config) -> RuntimeHandle {
     RuntimeActor::spawn(config, None, None)
 }
 
-impl RuntimeHandle {
-    pub async fn replace_config_when_idle(
-        &self,
-        config: Config,
-        agents: RuntimeAgents,
-    ) -> Result<u64, RuntimeError> {
-        self.ensure_open()?;
-        validate_config(&config).map_err(RuntimeError::from)?;
-        self.advance_watch_scope_generation(&config);
-        self.operation_cancellation
-            .cancel_lane_for_config_update(OperationLane::Observer);
-        let (response, result) = oneshot::channel();
-        self.control_tx
-            .send(ControlCommand::ReplaceConfigWhenIdle {
-                config: Box::new(config),
-                agents: Box::new(agents),
-                response,
-            })
-            .await
-            .map_err(|_| RuntimeError::Closed)?;
-        result.await.map_err(|_| RuntimeError::ResponseDropped)?
+#[derive(Clone, Copy, Default)]
+pub(super) struct ReusedAgentUpdates {
+    companion: bool,
+    observer: bool,
+    work_offers: bool,
+}
+
+pub(super) enum WorkOfferAgent<'a> {
+    Reuse,
+    Replace(Option<&'a CompanionAgent>),
+}
+
+impl ReusedAgentUpdates {
+    fn apply_companion(
+        &mut self,
+        companion: &mut CompanionAgent,
+        config: &Config,
+    ) -> Result<(), RuntimeError> {
+        if self.companion {
+            companion.update_config(config.companion.clone())?;
+            self.companion = false;
+        }
+        if self.work_offers {
+            companion.set_proactive_work_offers_enabled(config.work.proactive_offers_enabled);
+            self.work_offers = false;
+        }
+        Ok(())
     }
 
+    fn apply_observer(&mut self, observer: &mut ObserverAgent, config: &Config) {
+        if self.observer {
+            observer.update_observer_config(config.observer.clone());
+            self.observer = false;
+        }
+    }
+
+    fn clear_companion(&mut self) {
+        self.companion = false;
+        self.work_offers = false;
+    }
+}
+
+impl RuntimeHandle {
     pub async fn update_work_config(
         &self,
         work: crate::work::WorkConfig,
@@ -202,10 +222,6 @@ pub(super) fn drain_closed_commands(
                 None
             }
             ControlCommand::ReplaceCompanion { response, .. } => {
-                let _ = response.send(Err(RuntimeError::Closed));
-                None
-            }
-            ControlCommand::ReplaceConfigWhenIdle { response, .. } => {
                 let _ = response.send(Err(RuntimeError::Closed));
                 None
             }
@@ -509,17 +525,14 @@ impl RuntimeActor {
         config_revision: Option<u64>,
         snapshot_tx: &watch::Sender<RuntimeSnapshot>,
         config_tx: &watch::Sender<Config>,
+        coo_running: bool,
     ) -> Result<u64, RuntimeError> {
-        if let Some(companion) = self.companion.as_mut() {
-            companion.set_proactive_work_offers_enabled(work.proactive_offers_enabled)?;
-        }
-        self.config.work = work;
-        self.refresh_user_preparer();
+        let mut config = self.config.clone();
+        config.work = work;
         if let Some(config_revision) = config_revision {
-            self.config.revision = config_revision;
+            config.revision = config_revision;
         }
-        self.revision = self.revision.saturating_add(1);
-        self.publish_config(config_tx);
+        self.apply_reused_config(config, config_tx, coo_running, true)?;
         self.publish(snapshot_tx);
         Ok(self.revision)
     }
@@ -591,19 +604,7 @@ impl RuntimeActor {
         &mut self,
         operation: &mut RunningOperation,
     ) -> Result<AppendPendingResult, CompanionError> {
-        if self.config.chat.while_thinking != "append" {
-            return Ok(AppendPendingResult::NotUser);
-        }
-        let preparer = self
-            .user_preparer
-            .read()
-            .map(|preparer| preparer.clone())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-        let Some(preparer) = preparer else {
-            return Ok(AppendPendingResult::NotUser);
-        };
-        let pending = preparer.pending_messages()?;
-        operation.append_pending_inputs(pending, &preparer, |ids| {
+        operation.append_pending_inputs(|ids| {
             self.record_carried_cancelled_messages(ids);
         })
     }
@@ -871,22 +872,43 @@ impl RuntimeActor {
             });
         }
     }
-    fn reconcile_work_offer_replacement(
-        &self,
+    pub(super) fn take_companion_for_proactive(&mut self) -> Option<CompanionAgent> {
+        let mut companion = self.companion.take()?;
+        companion.set_work_offer_publication(self.work_offer_publication.clone());
+        Some(companion)
+    }
+
+    pub(super) fn reconcile_work_offers(
+        &mut self,
         config: &Config,
-        next_companion: Option<&CompanionAgent>,
-    ) -> Result<(), RuntimeError> {
+        companion: WorkOfferAgent<'_>,
+    ) -> Result<(), CompanionError> {
         let provider_changed = self.config.companion.provider != config.companion.provider;
-        let owner = next_companion.or(self.companion.as_ref());
-        if provider_changed {
-            if let Some(owner) = owner {
-                owner.invalidate_work_offers(true)?;
-            }
-        } else if !next_companion.is_some_and(CompanionAgent::work_offers_eligible) {
-            if let Some(owner) = owner {
-                owner.invalidate_work_offers(false)?;
-            }
+        let disabled =
+            self.config.work.proactive_offers_enabled && !config.work.proactive_offers_enabled;
+        let replacement_ineligible = matches!(companion, WorkOfferAgent::Replace(next)
+            if !next.is_some_and(CompanionAgent::work_offers_eligible));
+        if !provider_changed && !disabled && !replacement_ineligible {
+            return Ok(());
         }
+
+        // Serialize invalidation with offer creation in the mailbox and actor commit paths.
+        let _guard = self
+            .turn_commit_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(previous) = self
+            .user_preparer
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            previous.invalidate_work_offers(provider_changed)?;
+        }
+        if let WorkOfferAgent::Replace(Some(next)) = companion {
+            next.invalidate_work_offers(provider_changed)?;
+        }
+        std::mem::take(&mut self.work_offer_publication).cancel();
         Ok(())
     }
 
@@ -899,19 +921,20 @@ impl RuntimeActor {
         let config = config
             .map(|config| self.merge_config_update(config))
             .transpose()?;
-        let next_config = config.as_ref().unwrap_or(&self.config);
+        let next_config = config.unwrap_or_else(|| self.config.clone());
+        let invalidates_operations = invalidates_running_operations(&self.config, &next_config);
         let companion =
             companion.with_proactive_work_offers_enabled(next_config.work.proactive_offers_enabled);
-        self.reconcile_work_offer_replacement(next_config, Some(&companion))?;
+        self.reconcile_work_offers(&next_config, WorkOfferAgent::Replace(Some(&companion)))?;
         companion.synchronize_emotions()?;
         self.companion = Some(companion);
-        if let Some(config) = config {
-            self.refresh_judge(&config).await;
-            self.config = config;
-        } else {
-            let config = self.config.clone();
-            self.refresh_judge(&config).await;
+        self.reused_agent_updates.clear_companion();
+        if invalidates_operations {
+            self.begin_config_cancellation(&next_config);
+            self.operation_cancellation.renew();
         }
+        self.refresh_judge(&next_config, invalidates_operations);
+        self.config = next_config;
         if let Some(revision) = config_revision {
             self.full_config_revision = revision;
         }
@@ -938,7 +961,7 @@ impl RuntimeActor {
             let next_companion = agents.companion.take().map(|companion| {
                 companion.with_proactive_work_offers_enabled(config.work.proactive_offers_enabled)
             });
-            self.reconcile_work_offer_replacement(&config, next_companion.as_ref())?;
+            self.reconcile_work_offers(&config, WorkOfferAgent::Replace(next_companion.as_ref()))?;
             if let Some(companion) = &next_companion {
                 companion.synchronize_emotions()?;
                 self.companion_display_name = companion.display_name().to_owned();
@@ -946,6 +969,8 @@ impl RuntimeActor {
             self.observer = agents.observer.take();
             self.observation_delivery = agents.observation_delivery;
             self.companion = next_companion;
+            self.reused_agent_updates = ReusedAgentUpdates::default();
+            self.reused_agent_retry_at = None;
             self.refresh_user_preparer();
             self.memory = agents.memory.take();
             self.memory_run_at = self.memory.as_ref().map(|_| Instant::now());
@@ -954,9 +979,9 @@ impl RuntimeActor {
             self.user_commands_blocked = false;
         } else {
             self.validate_reused_providers(&config)?;
+            self.reconcile_work_offers(&config, WorkOfferAgent::Reuse)?;
             if let Some(companion) = self.companion.as_mut() {
-                companion
-                    .set_proactive_work_offers_enabled(config.work.proactive_offers_enabled)?;
+                companion.set_proactive_work_offers_enabled(config.work.proactive_offers_enabled);
                 companion.update_config(config.companion.clone())?;
             }
             if let Some(observer) = self.observer.as_mut() {
@@ -964,7 +989,7 @@ impl RuntimeActor {
             }
         }
         self.invalidate_watch_context_if_allowlist_changed(&config)?;
-        self.refresh_judge(&config).await;
+        self.refresh_judge(&config, true);
         self.operation_cancellation.renew();
         self.full_config_revision = config_revision;
         self.config = config;
@@ -994,38 +1019,107 @@ impl RuntimeActor {
         Ok(())
     }
 
-    pub(super) async fn update_config_without_factory(
+    pub(super) fn update_config_without_factory(
         &mut self,
         config: Config,
+        config_tx: &watch::Sender<Config>,
+        coo_running: bool,
+        observer_running: bool,
     ) -> Result<u64, RuntimeError> {
         let config_revision = config.revision;
         let config = self.merge_config_update(config)?;
         self.validate_reused_providers(&config)?;
-        if let Some(companion) = self.companion.as_mut() {
-            companion.set_proactive_work_offers_enabled(config.work.proactive_offers_enabled)?;
+        self.apply_reused_config(config, config_tx, coo_running, observer_running)?;
+        self.refresh_judge(&self.config.clone(), false);
+        self.full_config_revision = config_revision;
+        Ok(self.revision)
+    }
+
+    pub(super) fn validate_no_factory_config_update(
+        &self,
+        config: &Config,
+    ) -> Result<(), RuntimeError> {
+        self.validate_reused_providers(&self.merge_config_update(config.clone())?)
+    }
+
+    fn apply_reused_config(
+        &mut self,
+        config: Config,
+        config_tx: &watch::Sender<Config>,
+        coo_running: bool,
+        observer_running: bool,
+    ) -> Result<(), RuntimeError> {
+        self.reconcile_work_offers(&config, WorkOfferAgent::Reuse)?;
+        let mut updates = self.reused_agent_updates;
+        updates.companion |= self.config.companion != config.companion;
+        updates.observer |= self.config.observer != config.observer;
+        updates.work_offers |=
+            self.config.work.proactive_offers_enabled != config.work.proactive_offers_enabled;
+        if let Some(companion) = self.companion.as_mut().filter(|_| !coo_running) {
+            updates.apply_companion(companion, &config)?;
+            self.companion_display_name = companion.display_name().to_owned();
         }
-        if config.companion != self.config.companion {
-            if let Some(companion) = self.companion.as_mut() {
-                companion.update_config(config.companion.clone())?;
-            }
-        }
-        if config.observer != self.config.observer {
-            if let Some(observer) = self.observer.as_mut() {
-                observer.update_observer_config(config.observer.clone());
-            }
+        if let Some(observer) = self.observer.as_mut().filter(|_| !observer_running) {
+            updates.apply_observer(observer, &config);
         }
         self.invalidate_watch_context_if_allowlist_changed(&config)?;
-        self.refresh_judge(&config).await;
-        self.full_config_revision = config_revision;
+        self.reused_agent_updates = updates;
         self.config = config;
         self.revision = self.revision.saturating_add(1);
-        Ok(self.revision)
+        self.publish_config(config_tx);
+        Ok(())
+    }
+
+    pub(super) fn companion_config_pending(&self) -> bool {
+        self.companion.is_some()
+            && (self.reused_agent_updates.companion || self.reused_agent_updates.work_offers)
+    }
+
+    pub(super) fn apply_returned_agent_config(
+        &mut self,
+        coo_idle: bool,
+        observer_idle: bool,
+        snapshot_tx: &watch::Sender<RuntimeSnapshot>,
+    ) {
+        let observer_pending =
+            observer_idle && self.observer.is_some() && self.reused_agent_updates.observer;
+        if let Some(observer) = self.observer.as_mut().filter(|_| observer_pending) {
+            self.reused_agent_updates
+                .apply_observer(observer, &self.config);
+        }
+
+        let companion_pending = coo_idle
+            && self.companion_config_pending()
+            && self
+                .reused_agent_retry_at
+                .is_none_or(|deadline| deadline <= Instant::now());
+        if let Some(companion) = self.companion.as_mut().filter(|_| companion_pending) {
+            let result = self
+                .reused_agent_updates
+                .apply_companion(companion, &self.config);
+            self.companion_display_name = companion.display_name().to_owned();
+            self.reused_agent_retry_at = result.err().map(|error| {
+                if let Some(logger) = &self.logger {
+                    let _ = logger.write(
+                        "WARN",
+                        &format!("エージェントへの設定反映を再試行します: {error}"),
+                    );
+                }
+                Instant::now() + Duration::from_secs(1)
+            });
+        }
+        if observer_pending || companion_pending {
+            self.revision = self.revision.saturating_add(1);
+            self.publish(snapshot_tx);
+        }
     }
 
     pub(super) fn enter_degraded(&mut self, error: RuntimeLastError) -> u64 {
         self.operation_cancellation.cancel_current();
         self.observer = None;
         self.companion = None;
+        self.reused_agent_updates = ReusedAgentUpdates::default();
+        self.reused_agent_retry_at = None;
         self.refresh_user_preparer();
         self.memory = None;
         self.initialization_retry_at = None;
@@ -1040,6 +1134,8 @@ impl RuntimeActor {
         self.operation_cancellation.cancel_current();
         self.observer = None;
         self.companion = None;
+        self.reused_agent_updates = ReusedAgentUpdates::default();
+        self.reused_agent_retry_at = None;
         self.refresh_user_preparer();
         self.memory = None;
         self.initialization_retry_at = None;
@@ -1069,40 +1165,57 @@ impl RuntimeActor {
         self.revision
     }
 
-    pub(super) async fn replace_config(
+    pub(super) fn replace_config(
         &mut self,
         config: Config,
         mut agents: RuntimeAgents,
+        cancel_running: bool,
+        coo_running: bool,
     ) -> Result<u64, RuntimeError> {
         let config_revision = config.revision;
         let config = self.merge_config_update(config)?;
-        let next_companion = agents.companion.take().map(|companion| {
+        let mut next_companion = agents.companion.take().map(|companion| {
             companion.with_proactive_work_offers_enabled(config.work.proactive_offers_enabled)
         });
-        self.reconcile_work_offer_replacement(&config, next_companion.as_ref())?;
-        if let Some(companion) = &next_companion {
-            companion.synchronize_emotions()?;
+        self.reconcile_work_offers(&config, WorkOfferAgent::Replace(next_companion.as_ref()))?;
+        if let Some(companion) = &mut next_companion {
+            if coo_running {
+                // An active turn can hold the cursor lock across a provider call.
+                let previous = self
+                    .user_preparer
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(previous) = previous.as_ref() {
+                    companion.retain_emotion_state(previous);
+                }
+            } else {
+                companion.synchronize_emotions()?;
+            }
             self.companion_display_name = companion.display_name().to_owned();
         }
         self.observer = agents.observer.take();
         self.observation_delivery = agents.observation_delivery;
         self.companion = next_companion;
+        self.reused_agent_updates = ReusedAgentUpdates::default();
+        self.reused_agent_retry_at = None;
         self.refresh_user_preparer();
         self.memory = agents.memory.take();
         self.memory_run_at = self.memory.as_ref().map(|_| Instant::now());
         self.invalidate_watch_context_if_allowlist_changed(&config)?;
-        self.refresh_judge(&config).await;
+        self.refresh_judge(&config, cancel_running);
         self.full_config_revision = config_revision;
         self.config = config;
         self.user_commands_blocked = false;
         self.initialization_retry_delay = Duration::from_secs(1);
         self.initialization_retry_at = self.companion.as_ref().map(|_| Instant::now());
-        self.operation_cancellation.renew();
+        if cancel_running {
+            self.operation_cancellation.renew();
+        }
         self.revision = self.revision.saturating_add(1);
         Ok(self.revision)
     }
 
-    fn merge_config_update(&self, mut config: Config) -> Result<Config, RuntimeError> {
+    pub(super) fn merge_config_update(&self, mut config: Config) -> Result<Config, RuntimeError> {
         if config.revision < self.full_config_revision
             || (config.revision == self.config.revision && config.audio != self.config.audio)
         {
@@ -1125,12 +1238,7 @@ impl RuntimeActor {
         &mut self,
         next: &Config,
     ) -> Result<(), RuntimeError> {
-        if !self
-            .config
-            .capture
-            .allowlist
-            .effective_scope_changed(&next.capture.allowlist)
-        {
+        if !self.allowlist_scope_changed(next) {
             return Ok(());
         }
         let since = chrono::Utc::now();
@@ -1146,22 +1254,33 @@ impl RuntimeActor {
         Ok(())
     }
 
-    pub(super) async fn refresh_judge(&mut self, config: &Config) {
+    pub(super) fn allowlist_scope_changed(&self, next: &Config) -> bool {
+        self.config
+            .capture
+            .allowlist
+            .effective_scope_changed(&next.capture.allowlist)
+    }
+
+    pub(super) fn refresh_judge(&mut self, config: &Config, cancel_running: bool) {
         let judge_config = self.factory.as_ref().map_or_else(
             || config.judge.clone(),
             |factory| factory.resolve_judge_config(config),
         );
-        let feedback_store = self
-            .companion
-            .as_ref()
-            .and_then(CompanionAgent::judge_feedback_store_path);
+        let feedback_store = match self.companion.as_ref() {
+            Some(companion) => companion.judge_feedback_store_path(),
+            None => self
+                .user_preparer
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .and_then(crate::companion::user::UserMessagePreparer::judge_feedback_store_path),
+        };
         if self.judge.config() == &judge_config
             && self.judge.feedback_store_path() == feedback_store.as_deref()
         {
             return;
         }
-        let previous = self.judge.clone();
-        let start_gate = previous.begin_shutdown();
+        let start_gate = self.judge.begin_shutdown(cancel_running);
         self.judge_generation = self.judge_generation.saturating_add(1);
         self.judge = std::sync::Arc::new(
             crate::judge::JudgeAgent::new_with_start_gate(judge_config, start_gate)

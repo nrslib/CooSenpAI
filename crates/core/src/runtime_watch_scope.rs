@@ -46,24 +46,24 @@ impl RuntimeHandle {
         );
         self.cancel_operations_for_config_update();
     }
+}
 
-    pub(super) fn advance_watch_scope_generation(&self, next: &Config) {
+impl RuntimeActor {
+    pub(super) fn begin_config_cancellation(&self, next: &Config) {
         let _guard = self
             .watch_scope_commit_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let current = self.config_rx.borrow();
-        if current.watch_capture_scope_changed(next) {
+        if self.config.watch_capture_scope_changed(next) {
             advance_scope_generation(
                 &self.watch_scope_generation,
                 &self.watch_scope_cancellation,
                 self.operation_cancellation.shutdown_token(),
             );
         }
+        self.operation_cancellation
+            .cancel_current_for_config_update();
     }
-}
-
-impl RuntimeActor {
     pub(super) fn publish_config(&self, config_tx: &watch::Sender<Config>) {
         let _guard = self
             .watch_scope_commit_lock

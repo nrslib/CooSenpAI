@@ -22,6 +22,8 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::task_tracker::TaskTrackerToken;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 pub const JUDGE_PROTOCOL_VERSION: u8 = 1;
@@ -594,12 +596,13 @@ impl JudgeStartGate {
         }
         tokio::time::timeout_at(deadline, async {
             loop {
+                let notified = self.notify.notified();
                 if self.open.load(Ordering::Acquire) {
                     return Ok(());
                 }
                 tokio::select! {
                     _ = cancellation.cancelled() => return Err(JudgeError::Cancelled),
-                    _ = self.notify.notified() => {}
+                    _ = notified => {}
                 }
             }
         })
@@ -610,8 +613,12 @@ impl JudgeStartGate {
     }
 
     async fn wait_until_open(&self) {
-        while !self.open.load(Ordering::Acquire) {
-            self.notify.notified().await;
+        loop {
+            let notified = self.notify.notified();
+            if self.open.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
         }
     }
 }
@@ -936,6 +943,8 @@ async fn request_with_deadline(
 pub struct JudgeAgent {
     config: JudgeConfig,
     transports: Arc<Vec<Arc<dyn JudgeTransport>>>,
+    start_gate: Arc<JudgeStartGate>,
+    evaluations: TaskTracker,
     logger: Option<Arc<dyn RuntimeLogger>>,
     session: String,
     sequence: Arc<AtomicU64>,
@@ -967,6 +976,8 @@ impl JudgeAgent {
         Self {
             config,
             transports: Arc::new(transports),
+            start_gate,
+            evaluations: TaskTracker::new(),
             logger: None,
             session: Uuid::new_v4().to_string(),
             sequence: Arc::new(AtomicU64::new(0)),
@@ -1073,15 +1084,25 @@ impl JudgeAgent {
     }
 
     pub async fn shutdown(&self) {
-        let gate = self.begin_shutdown();
+        let gate = self.begin_shutdown(true);
         let _ = tokio::time::timeout(JUDGE_SHUTDOWN_TIMEOUT, gate.wait_until_open()).await;
     }
 
-    pub(crate) fn begin_shutdown(&self) -> Arc<JudgeStartGate> {
+    pub(crate) fn track_evaluation(&self) -> TaskTrackerToken {
+        self.evaluations.token()
+    }
+
+    pub(crate) fn begin_shutdown(&self, cancel_running: bool) -> Arc<JudgeStartGate> {
         let gate = JudgeStartGate::closed();
         let transports = self.transports.clone();
+        let start_gate = self.start_gate.clone();
+        let evaluations = self.evaluations.clone();
+        evaluations.close();
         let gate_for_task = gate.clone();
         tokio::spawn(async move {
+            if !cancel_running {
+                evaluations.wait().await;
+            }
             for transport in transports.iter() {
                 transport.reset().await;
             }
@@ -1091,6 +1112,7 @@ impl JudgeAgent {
                     .map(|transport| async { transport.wait_for_shutdown().await }),
             )
             .await;
+            start_gate.wait_until_open().await;
             gate_for_task.release();
         });
         gate

@@ -88,7 +88,7 @@ impl UserMessagePreparer {
     fn work_offer_action_parts(
         &self,
     ) -> Result<(&CompanionStorage, &crate::work::WorkOfferStore), CompanionError> {
-        if !self.work_offers_eligible || !self.uses_persistent_queue() {
+        if !self.work_executor_available || !self.uses_persistent_queue() {
             return Err(PersistenceError::Invalid(
                 "現在の設定では作業の申し出へ応答できません".into(),
             )
@@ -112,6 +112,23 @@ impl UserMessagePreparer {
             .into());
         }
         Ok((storage, store))
+    }
+
+    pub(crate) fn invalidate_work_offers(&self, all: bool) -> Result<(), CompanionError> {
+        if let (Some(storage), Some(store)) = (&self.storage, &self.work_offer_store) {
+            if all {
+                store.invalidate_all()?;
+            } else {
+                store.invalidate_current(storage.conversation_generation()?)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn judge_feedback_store_path(&self) -> Option<PathBuf> {
+        self.storage
+            .as_ref()
+            .map(CompanionStorage::judge_feedback_store_path)
     }
 
     pub(crate) fn accept_work_offer(

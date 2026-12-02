@@ -1,7 +1,8 @@
+use super::tutorial_state::PreparedConfigRuntime;
 use super::*;
-use crate::commands_config::{invalidates_running_operations, work_config_is_only_difference};
-use crate::config_update::ConfigUpdateOutcome;
+use crate::config_update::{ConfigUpdateCoordinator, ConfigUpdateOutcome};
 use coosenpai_core::config::audio_config_is_only_difference;
+use coosenpai_core::config::work_config_is_only_difference;
 use coosenpai_core::locale::{text, Locale, TextKey};
 
 impl DesktopState {
@@ -70,7 +71,6 @@ impl DesktopState {
             &staged,
             Locale::from_config(&staged.ui.language),
         );
-        let invalidates_operations = invalidates_running_operations(&persisted_before, &staged);
         let work_mode_only = work_config_is_only_difference(&persisted_before, &staged);
         let watch_enabled_is_only_difference =
             watch_enabled_is_only_difference(&persisted_before, &staged);
@@ -88,8 +88,14 @@ impl DesktopState {
             permit.command() == crate::command_guard::DesktopCommand::ConfigProviderUpdate;
         let prepared_runtime = if requires_factory && !provider_update {
             Some(
-                self.prepare_config_for_current_mode(&staged, persona_notice.clone())
-                    .await?,
+                PreparedConfigRuntime::prepare(
+                    &self.runtime,
+                    &self.factory,
+                    &self.tutorial,
+                    &staged,
+                    persona_notice.clone(),
+                )
+                .await?,
             )
         } else {
             None
@@ -164,14 +170,18 @@ impl DesktopState {
                 let prepared_runtime = match prepared_runtime {
                     Some(prepared_runtime) => prepared_runtime,
                     None => {
-                        self.prepare_config_for_current_mode(&config, persona_notice)
-                            .await?
+                        PreparedConfigRuntime::prepare(
+                            &self.runtime,
+                            &self.factory,
+                            &self.tutorial,
+                            &config,
+                            persona_notice,
+                        )
+                        .await?
                     }
                 };
-                if invalidates_operations {
-                    self.runtime.quiesce_for_config_update().await?;
-                }
-                self.apply_prepared_config(config.clone(), invalidates_operations, prepared_runtime)
+                prepared_runtime
+                    .apply(&self.runtime, &self.tutorial, config.clone())
                     .await
             }
             .await
@@ -392,16 +402,18 @@ impl DesktopState {
             )));
         }
         let config = self.runtime.config();
-        let tutorial_provider = self.tutorial.lock().await.provider();
-        if let Some(provider) = tutorial_provider {
-            let agents = self.factory.build_tutorial_agents(&config, provider)?;
-            self.runtime.replace_config(config, agents).await?;
-        } else {
-            let companion = self.factory.build_companion_candidate(&config).await?;
-            self.runtime.replace_companion(companion).await?;
-        }
-        self.publish_event(crate::snapshot_presenter::SnapshotEvent::CompanionStopped)
-            .await;
+        apply_runtime_persona(
+            &self.runtime,
+            &self.factory,
+            &self.tutorial,
+            config.clone(),
+            None,
+        )
+        .await?;
+        self.publish_event(crate::snapshot_presenter::SnapshotEvent::ConfigLoaded(
+            config,
+        ))
+        .await;
         transaction.commit()?;
         Ok(())
     }
@@ -409,9 +421,30 @@ impl DesktopState {
     pub(super) async fn switch_persona_raw(
         self: &Arc<Self>,
         persona: String,
+        persona_saved: bool,
+    ) -> Result<Config, ConfigCommitError> {
+        let selection = if persona_saved {
+            PersonaSelection::Saved
+        } else {
+            PersonaSelection::Normal
+        };
+        self.switch_persona(persona, selection).await
+    }
+
+    pub(super) async fn switch_persona_during_setup_raw(
+        self: &Arc<Self>,
+        persona: String,
+    ) -> Result<Config, ConfigCommitError> {
+        self.switch_persona(persona, PersonaSelection::Setup).await
+    }
+
+    async fn switch_persona(
+        &self,
+        persona: String,
+        selection: PersonaSelection,
     ) -> Result<Config, ConfigCommitError> {
         let transaction = self.config_update.begin().await;
-        if !self.runtime_active.load(Ordering::Acquire) {
+        if selection != PersonaSelection::Setup && !self.runtime_active.load(Ordering::Acquire) {
             return Err(ConfigCommitError::Runtime(RuntimeError::Factory(
                 text(
                     TextKey::WatchConfigInvalid,
@@ -420,92 +453,31 @@ impl DesktopState {
                 .to_owned(),
             )));
         }
-        let recovery = self.runtime.config();
-        let mut previous = String::new();
-        let config =
-            coosenpai_core::config::patch_config(&self.paths, Some(&recovery), |mut config| {
-                previous.clone_from(&config.companion.persona);
-                config.companion.persona = persona.clone();
-                Ok(config)
-            })?;
-        self.config_update.observe_config_revision(config.revision);
-        if previous == persona {
-            self.runtime
-                .update_config_without_factory(config.clone())
-                .await?;
-            transaction.commit_config(config.revision)?;
-            self.publish_event(crate::snapshot_presenter::SnapshotEvent::ConfigLoaded(
-                config.clone(),
-            ))
-            .await;
-            return Ok(config);
-        }
-        let locale = Locale::from_config(&config.ui.language);
-        let tutorial_provider = self.tutorial.lock().await.provider();
-        let replace_result = if let Some(provider) = tutorial_provider {
-            let agents = self.factory.build_tutorial_agents(&config, provider)?;
-            self.runtime.replace_config(config.clone(), agents).await
-        } else {
-            let notice = text(TextKey::PersonaChangedNotice, locale)
-                .replace("{previous}", &previous)
-                .replace("{next}", &persona);
-            let companion = self
-                .factory
-                .build_companion_candidate_with_notice(&config, Some(notice))
-                .await?;
-            self.runtime
-                .replace_companion_with_config(config.clone(), companion)
-                .await
+        let config = match commit_runtime_persona_selection(
+            &self.runtime,
+            &self.factory,
+            &self.tutorial,
+            &self.paths,
+            &self.config_update,
+            persona,
+            selection,
+        )
+        .await
+        {
+            Err(error @ ConfigCommitError::Runtime(_)) => {
+                let locale = Locale::from_config(&self.runtime.config().ui.language);
+                self.runtime
+                    .enter_degraded(config_commit_last_error_for_locale(&error, locale))
+                    .await?;
+                self.finish_config_degraded_state(&error).await;
+                return Err(error);
+            }
+            result => result?,
         };
-        if let Err(error) = replace_result {
-            let error = ConfigCommitError::Runtime(error);
-            self.runtime
-                .enter_degraded(config_commit_last_error_for_locale(
-                    &error,
-                    Locale::from_config(&config.ui.language),
-                ))
-                .await?;
-            self.finish_config_degraded_state(&error).await;
-            return Err(error);
-        }
         transaction.commit_config(config.revision)?;
-        self.publish_event(
-            crate::snapshot_presenter::SnapshotEvent::CompanionReconfigured(config.clone()),
-        )
-        .await;
-        Ok(config)
-    }
-
-    pub(super) async fn switch_persona_during_setup_raw(
-        self: &Arc<Self>,
-        persona: String,
-    ) -> Result<Config, ConfigCommitError> {
-        let transaction = self.config_update.begin().await;
-        let recovery = self.runtime.config();
-        let mut previous = String::new();
-        let config =
-            coosenpai_core::config::patch_config(&self.paths, Some(&recovery), |mut config| {
-                previous.clone_from(&config.companion.persona);
-                config.companion.persona = persona.clone();
-                Ok(config)
-            })?;
-        self.config_update.observe_config_revision(config.revision);
-        if previous == persona {
-            self.runtime
-                .update_config_without_factory(config.clone())
-                .await?;
-            transaction.commit_config(config.revision)?;
-            self.publish_event(crate::snapshot_presenter::SnapshotEvent::ConfigLoaded(
-                config.clone(),
-            ))
-            .await;
-            return Ok(config);
-        }
-        self.runtime.update_config(config.clone()).await?;
-        transaction.commit_config(config.revision)?;
-        self.publish_event(
-            crate::snapshot_presenter::SnapshotEvent::CompanionReconfigured(config.clone()),
-        )
+        self.publish_event(crate::snapshot_presenter::SnapshotEvent::ConfigLoaded(
+            config.clone(),
+        ))
         .await;
         Ok(config)
     }
@@ -596,8 +568,7 @@ where
         update,
     )?;
     let staged = stage_without_keymap(&requested, &previous);
-    let provider_start_gate = invalidates_running_operations(&previous, &staged)
-        .then(|| runtime.block_provider_starts_for_config_update());
+    let provider_start_gate = runtime.block_provider_starts_for_config_change(&staged);
     Ok(PreparedConfigUpdate {
         previous,
         staged,
@@ -704,23 +675,10 @@ async fn rollback_after_runtime_failure(
     shortcut_version: u64,
 ) {
     restore_shortcuts_after_failed_commit(state, previous, shortcut_version).await;
-    match save_config_preserving_audio(&state.paths, committed, previous) {
-        Ok((rollback, _)) => {
-            state
-                .config_update
-                .observe_config_revision(rollback.revision);
-            let runtime_update = match state
-                .factory
-                .prepare_connectome_resolution(rollback.clone())
-                .await
-            {
-                Ok(_) => state
-                    .runtime
-                    .update_config_without_factory(rollback.clone())
-                    .await
-                    .map_err(|error| error.to_string()),
-                Err(reason) => Err(reason.to_owned()),
-            };
+    match rollback_config_file(&state.paths, &state.config_update, previous, committed) {
+        Ok(rollback) => {
+            let runtime_update =
+                restore_runtime_config(&state.runtime, &state.factory, &rollback).await;
             if let Err(error) = runtime_update {
                 let _ = state.logger.write(
                     "WARN",
@@ -740,6 +698,33 @@ async fn rollback_after_runtime_failure(
             );
         }
     }
+}
+
+fn rollback_config_file(
+    paths: &ConfigPaths,
+    config_update: &ConfigUpdateCoordinator,
+    previous: &Config,
+    committed: &Config,
+) -> Result<Config, coosenpai_core::config::ConfigError> {
+    let (rollback, _) = save_config_preserving_audio(paths, committed, previous)?;
+    config_update.observe_config_revision(rollback.revision);
+    Ok(rollback)
+}
+
+async fn restore_runtime_config(
+    runtime: &RuntimeHandle,
+    factory: &DesktopRuntimeFactory,
+    rollback: &Config,
+) -> Result<(), String> {
+    factory
+        .prepare_connectome_resolution(rollback.clone())
+        .await
+        .map_err(str::to_owned)?;
+    runtime
+        .update_config_without_factory(rollback.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn stage_without_keymap(requested: &Config, previous: &Config) -> Config {
@@ -779,6 +764,88 @@ fn persona_change_notice(previous: &Config, next: &Config, locale: Locale) -> Op
             .replace("{previous}", &previous.companion.persona)
             .replace("{next}", &next.companion.persona)
     })
+}
+
+async fn apply_runtime_persona(
+    runtime: &RuntimeHandle,
+    factory: &DesktopRuntimeFactory,
+    tutorial: &Mutex<crate::tutorial::TutorialController>,
+    config: Config,
+    notice: Option<String>,
+) -> Result<(), ConfigCommitError> {
+    PreparedConfigRuntime::prepare(runtime, factory, tutorial, &config, notice)
+        .await?
+        .apply(runtime, tutorial, config)
+        .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PersonaSelection {
+    Normal,
+    Saved,
+    Setup,
+}
+
+async fn commit_runtime_persona_selection(
+    runtime: &RuntimeHandle,
+    factory: &DesktopRuntimeFactory,
+    tutorial: &Mutex<crate::tutorial::TutorialController>,
+    paths: &ConfigPaths,
+    config_update: &ConfigUpdateCoordinator,
+    persona: String,
+    selection: PersonaSelection,
+) -> Result<Config, ConfigCommitError> {
+    let current = runtime.config();
+    let (previous, candidate) = coosenpai_core::config::prepare_config_update(
+        paths,
+        Some(&current),
+        None,
+        |mut config| {
+            config.companion.persona = persona;
+            Ok(config)
+        },
+    )?;
+    let mut comparable = current.clone();
+    comparable.revision = candidate.revision;
+    let prepared = if selection == PersonaSelection::Saved || comparable != candidate {
+        let notice = (selection != PersonaSelection::Setup)
+            .then(|| {
+                persona_change_notice(
+                    &current,
+                    &candidate,
+                    Locale::from_config(&candidate.ui.language),
+                )
+            })
+            .flatten();
+        Some(PreparedConfigRuntime::prepare(runtime, factory, tutorial, &candidate, notice).await?)
+    } else {
+        None
+    };
+    let (config, rollback_base) = save_config_preserving_audio(paths, &previous, &candidate)?;
+    config_update.observe_config_revision(config.revision);
+    let applied = match prepared {
+        Some(prepared) => prepared.apply(runtime, tutorial, config.clone()).await,
+        None => runtime
+            .update_config_without_factory(config.clone())
+            .await
+            .map(|_| ())
+            .map_err(ConfigCommitError::Runtime),
+    };
+    if let Err(error) = applied {
+        let rollback = async {
+            let rollback = rollback_config_file(paths, config_update, &rollback_base, &config)
+                .map_err(|error| error.to_string())?;
+            restore_runtime_config(runtime, factory, &rollback).await
+        }
+        .await;
+        return match rollback {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(RuntimeError::Factory(format!(
+                "人格設定の適用に失敗しました ({error})。設定の復元に失敗しました ({rollback_error})"
+            )).into()),
+        };
+    }
+    Ok(config)
 }
 
 pub(crate) fn config_commit_last_error_for_locale(

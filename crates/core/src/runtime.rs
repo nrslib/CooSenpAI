@@ -1,7 +1,7 @@
 use crate::companion::{
     AttachmentOcrFailureKind, CompanionAgent, CompanionError, CompanionResponse,
 };
-use crate::config::{validate_config, Config, ConfigPaths};
+use crate::config::{invalidates_running_operations, validate_config, Config, ConfigPaths};
 use crate::judge::JudgeAgent;
 use crate::locale::{text, Locale, TextKey};
 use crate::memory::{MemoryService, MemoryStatus};
@@ -101,8 +101,6 @@ impl RuntimeHandle {
     pub async fn update_config(&self, config: Config) -> Result<u64, RuntimeError> {
         self.ensure_open()?;
         validate_config(&config).map_err(RuntimeError::from)?;
-        self.advance_watch_scope_generation(&config);
-        self.cancel_operations_for_config_update();
         let (response, result) = oneshot::channel();
         self.priority_tx
             .send(PriorityCommand::UpdateConfig {
@@ -121,8 +119,6 @@ impl RuntimeHandle {
     ) -> Result<u64, RuntimeError> {
         self.ensure_open()?;
         validate_config(&config).map_err(RuntimeError::from)?;
-        self.advance_watch_scope_generation(&config);
-        self.cancel_operations_for_config_update();
         let (response, result) = oneshot::channel();
         self.priority_tx
             .send(PriorityCommand::ReplaceConfig {
@@ -343,7 +339,15 @@ impl RuntimeHandle {
         ProviderStartGate::new(self.operation_cancellation.clone())
     }
 
-    pub fn block_provider_starts_for_config_update(&self) -> ProviderStartGate {
+    pub fn block_provider_starts_for_config_change(
+        &self,
+        next: &Config,
+    ) -> Option<ProviderStartGate> {
+        invalidates_running_operations(&self.config_rx.borrow(), next)
+            .then(|| self.block_provider_starts_for_config_update())
+    }
+
+    fn block_provider_starts_for_config_update(&self) -> ProviderStartGate {
         ProviderStartGate::new_for_config_update(self.operation_cancellation.clone())
     }
 
@@ -430,6 +434,9 @@ pub struct RuntimeActor {
     user_commands_blocked: bool,
     user_cancel_recovery: Option<String>,
     agent_rebuild_pending: bool,
+    work_offer_publication: CancellationToken,
+    reused_agent_updates: support::ReusedAgentUpdates,
+    reused_agent_retry_at: Option<Instant>,
 }
 
 fn update_observer_execution_attempt(
@@ -788,6 +795,9 @@ impl RuntimeActor {
                 user_commands_blocked: false,
                 user_cancel_recovery: None,
                 agent_rebuild_pending: false,
+                work_offer_publication: CancellationToken::new(),
+                reused_agent_updates: support::ReusedAgentUpdates::default(),
+                reused_agent_retry_at: None,
             };
             let mut running_observer: Option<RunningOperation> = None;
             actor.sync_microphone_command_policy();
@@ -800,6 +810,11 @@ impl RuntimeActor {
                 let _ = logger.write("INFO", "CooSenpAI runtimeを初期化しました。");
             }
             loop {
+                actor.apply_returned_agent_config(
+                    running_coo.is_none(),
+                    running_observer.is_none(),
+                    &snapshot_tx,
+                );
                 for _ in
                     0..MAX_QUEUED_USER_COMMANDS_PER_TURN.saturating_sub(user_commands_processed)
                 {
@@ -815,7 +830,10 @@ impl RuntimeActor {
                         &snapshot_tx,
                     );
                 }
-                if running_coo.is_none() && !actor.operation_cancellation.provider_starts_blocked()
+                if running_coo.is_none()
+                    && priority_rx.is_empty()
+                    && !actor.companion_config_pending()
+                    && !actor.operation_cancellation.provider_starts_blocked()
                 {
                     if actor.user_work_is_pending(&volatile_users) {
                         actor.user_work_pending = true;
@@ -934,9 +952,8 @@ impl RuntimeActor {
                     } else {
                         !coo_started
                             && running_coo.is_none()
+                            && !actor.companion_config_pending()
                             && !actor.user_work_is_pending(&volatile_users)
-                            && (!matches!(&command, ControlCommand::ReplaceConfigWhenIdle { .. })
-                                || running_observer.is_none())
                     };
                     if !lane_free {
                         control_queue.push_back(command);
@@ -963,6 +980,7 @@ impl RuntimeActor {
                     }
                 }
                 let coo_idle = running_coo.is_none();
+                let reused_agent_retry_at = actor.reused_agent_retry_at;
                 let initialization_retry_deadline = actor
                     .initialization_retry_at
                     .unwrap_or_else(|| Instant::now() + Duration::from_secs(24 * 60 * 60));
@@ -1073,6 +1091,23 @@ impl RuntimeActor {
                             }
                             continue;
                         }
+                        let config_update_cancels = if let Some(config) = command.config_update() {
+                            match actor.merge_config_update(config.clone()) {
+                                Ok(merged) => {
+                                    if matches!(&command, PriorityCommand::UpdateConfigWithoutFactory { .. }) {
+                                        actor.allowlist_scope_changed(&merged)
+                                    } else {
+                                        invalidates_running_operations(&actor.config, &merged)
+                                    }
+                                }
+                                Err(error) => {
+                                    command.reject_config_update(error);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            false
+                        };
                         match command {
                             PriorityCommand::ResetCompanionEmotions { response } => {
                                 let result = actor.reset_companion_emotions();
@@ -1086,9 +1121,10 @@ impl RuntimeActor {
                                     .or_else(|| actor.terminal_user_input_id());
                                 let mut termination_ack = true;
                                 if let Some(operation) = running_coo.take() {
+                                    let agents_replaced = operation.agents_replaced;
                                     match operation.cancel_and_wait().await {
                                         CancellationResult::Outcome(outcome) => {
-                                            actor.restore_cancelled_operation(outcome, &snapshot_tx);
+                                            actor.restore_cancelled_operation(outcome, agents_replaced, &snapshot_tx);
                                         }
                                         CancellationResult::TerminatedWithoutOutcome => {
                                             if let Some(input_id) = input_id.as_deref() {
@@ -1129,6 +1165,7 @@ impl RuntimeActor {
                                     config_revision,
                                     &snapshot_tx,
                                     &config_tx,
+                                    running_coo.is_some(),
                                 );
                                 let _ = response.send(result);
                             }
@@ -1158,11 +1195,11 @@ impl RuntimeActor {
                                 );
                                 let _ = response.send(Ok(revision));
                             }
-                            PriorityCommand::UpdateConfigWithoutFactory { config, response } => {
-                                let result = actor.update_config_without_factory(*config).await;
-                                if result.is_ok() {
-                                    actor.publish_config(&config_tx);
-                                }
+                            PriorityCommand::UpdateConfigWithoutFactory { config, response }
+                                if !config_update_cancels => {
+                                let result = actor.update_config_without_factory(
+                                    *config, &config_tx, running_coo.is_some(), running_observer.is_some(),
+                                );
                                 let _ = response.send(result);
                                 actor.publish(&snapshot_tx);
                             }
@@ -1175,7 +1212,43 @@ impl RuntimeActor {
                                 );
                                 let _ = response.send(result);
                             }
+                            PriorityCommand::UpdateConfig { config, response }
+                                if !config_update_cancels => {
+                                let result = if let Some(factory) = actor.factory.clone() {
+                                    async {
+                                        let merged = actor.merge_config_update(config.as_ref().clone())?;
+                                        let agents = factory.build_preserving_operations(&merged).await
+                                            .map_err(RuntimeError::Factory)?;
+                                        actor.apply_prepared_config_preserving_operations(
+                                            *config, agents, &mut running_coo, &mut running_observer, &config_tx,
+                                        )
+                                    }.await
+                                } else {
+                                    actor.update_config_without_factory(
+                                        *config, &config_tx, running_coo.is_some(), running_observer.is_some(),
+                                    )
+                                };
+                                actor.publish(&snapshot_tx);
+                                let _ = response.send(result);
+                            }
+                            PriorityCommand::ReplaceConfig { config, agents, response }
+                                if !config_update_cancels => {
+                                let result = actor.apply_prepared_config_preserving_operations(
+                                    *config, *agents, &mut running_coo, &mut running_observer, &config_tx,
+                                );
+                                actor.publish(&snapshot_tx);
+                                let _ = response.send(result);
+                            }
                             command => {
+                                if let Some(config) = command.config_update() {
+                                    if matches!(&command, PriorityCommand::UpdateConfigWithoutFactory { .. }) {
+                                        if let Err(error) = actor.validate_no_factory_config_update(config) {
+                                            command.reject_config_update(error);
+                                            continue;
+                                        }
+                                    }
+                                    actor.begin_config_cancellation(config);
+                                }
                                 let clear_user_state = matches!(
                                     &command,
                                     PriorityCommand::Quiesce {
@@ -1185,6 +1258,7 @@ impl RuntimeActor {
                                 );
                                 let interrupted_operation = running_observer.is_some() || running_coo.is_some();
                                 if let Some(operation) = running_observer.take() {
+                                    let agents_replaced = operation.agents_replaced;
                                     if let Some(logger) = &actor.logger {
                                         let _ = logger.write("INFO", &format!("runtime 操作を中断しました: operation={} reason={}", operation.kind_label(), command.cancellation_reason()));
                                     }
@@ -1192,20 +1266,21 @@ impl RuntimeActor {
                                     if let CancellationResult::Outcome(outcome) =
                                         operation.cancel_and_wait().await
                                     {
-                                        actor.restore_cancelled_operation(outcome, &snapshot_tx);
+                                        actor.restore_cancelled_operation(outcome, agents_replaced, &snapshot_tx);
                                     } else {
                                         actor.observer_execution = None;
                                     }
                                     actor.operation_cancellation.renew_lane(OperationLane::Observer);
                                 }
                                 if let Some(operation) = running_coo.take() {
+                                    let agents_replaced = operation.agents_replaced;
                                     if let Some(logger) = &actor.logger {
                                         let _ = logger.write("INFO", &format!("runtime 操作を中断しました: operation={} reason={}", operation.kind_label(), command.cancellation_reason()));
                                     }
                                     let user_input_ids = operation.user_input_ids().to_vec();
                                     match operation.cancel_and_wait().await {
                                         CancellationResult::Outcome(outcome) => {
-                                            actor.restore_cancelled_operation(outcome, &snapshot_tx);
+                                            actor.restore_cancelled_operation(outcome, agents_replaced, &snapshot_tx);
                                         }
                                         CancellationResult::TerminatedWithoutOutcome => {
                                             for input_id in &user_input_ids {
@@ -1231,6 +1306,9 @@ impl RuntimeActor {
                                     actor.close_user_waiters();
                                     actor.user_work_pending = false;
                                     actor.user_commands_blocked = true;
+                                }
+                                if config_update_cancels {
+                                    actor.phase = RuntimePhase::Idle;
                                 }
                                 actor.operation_cancellation.cancel_current();
                                 if actor
@@ -1308,7 +1386,9 @@ impl RuntimeActor {
                             actor.user_work_pending = true;
                         }
                     }
-                    _ = tokio::time::sleep_until(initialization_retry_deadline), if coo_idle && (actor.agent_rebuild_pending || !actor.user_work_is_pending(&volatile_users) || actor.companion.is_none()) && actor.initialization_retry_at.is_some() && !actor.operation_cancellation.provider_starts_blocked() => {
+                    _ = tokio::time::sleep_until(reused_agent_retry_at.unwrap_or_else(Instant::now)), if reused_agent_retry_at.is_some()
+                        && coo_idle && actor.companion_config_pending() => {}
+                    _ = tokio::time::sleep_until(initialization_retry_deadline), if coo_idle && !actor.companion_config_pending() && (actor.agent_rebuild_pending || !actor.user_work_is_pending(&volatile_users) || actor.companion.is_none()) && actor.initialization_retry_at.is_some() && !actor.operation_cancellation.provider_starts_blocked() => {
                         if let StartResult::Running(operation) = actor.start_initialization_operation(&snapshot_tx) {
                             running_coo = Some(*operation);
                         }
@@ -1365,6 +1445,31 @@ impl RuntimeActor {
         }
     }
 
+    fn apply_prepared_config_preserving_operations(
+        &mut self,
+        config: Config,
+        agents: RuntimeAgents,
+        running_coo: &mut Option<RunningOperation>,
+        running_observer: &mut Option<RunningOperation>,
+        config_tx: &watch::Sender<Config>,
+    ) -> Result<u64, RuntimeError> {
+        let revision = self.replace_config(config, agents, false, running_coo.is_some())?;
+        // The old tasks still commit their results, but no longer own the agent slots.
+        for (lane, running) in [
+            (OperationLane::Observer, running_observer),
+            (OperationLane::Coo, running_coo),
+        ] {
+            if let Some(operation) = running {
+                operation.agents_replaced = true;
+            } else {
+                self.operation_cancellation.renew_lane(lane);
+            }
+        }
+        self.agent_rebuild_pending = false;
+        self.publish_config(config_tx);
+        Ok(revision)
+    }
+
     async fn handle_priority(
         &mut self,
         command: PriorityCommand,
@@ -1396,7 +1501,8 @@ impl RuntimeActor {
                 config_revision,
                 response,
             } => {
-                let result = self.update_work_config(work, config_revision, snapshot_tx, config_tx);
+                let result =
+                    self.update_work_config(work, config_revision, snapshot_tx, config_tx, false);
                 let _ = response.send(result);
             }
             PriorityCommand::UpdateWatchEnabled {
@@ -1454,10 +1560,8 @@ impl RuntimeActor {
                 self.publish(snapshot_tx);
             }
             PriorityCommand::UpdateConfigWithoutFactory { config, response } => {
-                let result = self.update_config_without_factory(*config).await;
-                if result.is_ok() {
-                    self.publish_config(config_tx);
-                }
+                let result = self.update_config_without_factory(*config, config_tx, false, false);
+                self.operation_cancellation.renew();
                 let _ = response.send(result);
                 self.publish(snapshot_tx);
             }
@@ -1466,7 +1570,7 @@ impl RuntimeActor {
                 agents,
                 response,
             } => {
-                let result = self.replace_config(*config, *agents).await;
+                let result = self.replace_config(*config, *agents, true, false);
                 if result.is_ok() {
                     self.publish_config(config_tx);
                 }

@@ -541,10 +541,7 @@ impl DesktopState {
     ) -> AppSnapshot {
         let config_for_connectome = match &event {
             crate::snapshot_presenter::SnapshotEvent::ConfigLoaded(config)
-            | crate::snapshot_presenter::SnapshotEvent::ConfigSaved(config)
-            | crate::snapshot_presenter::SnapshotEvent::CompanionReconfigured(config) => {
-                Some(config.clone())
-            }
+            | crate::snapshot_presenter::SnapshotEvent::ConfigSaved(config) => Some(config.clone()),
             _ => None,
         };
         let input = self.snapshot_input(event);

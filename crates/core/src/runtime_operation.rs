@@ -2,6 +2,7 @@ use super::operation_state::{
     OperationCancellationHandle, OperationCancellationReason, OperationLane, OperationOutcome,
     OperationReply, RunningOperation, StartResult, UserAppendControl,
 };
+use super::support::WorkOfferAgent;
 use super::*;
 use crate::companion_storage::PendingUserMessage;
 use crate::observer::ScopedObservationOptions;
@@ -207,6 +208,9 @@ impl RuntimeActor {
         let append_mode = self.config.chat.while_thinking == "append";
         let dispatch_seq = companion.active_user_dispatch_seq();
         let provider = companion.provider_client();
+        let append_preparer = append_mode.then(|| {
+            companion.user_message_preparer_with_runtime_queue(self.runtime_user_queue.clone())
+        });
         let (additional_tx, additional_rx) = tokio::sync::mpsc::unbounded_channel();
         let accepted_mid_turn_ids = Arc::new(Mutex::new(HashSet::new()));
         self.phase = RuntimePhase::Companion;
@@ -250,13 +254,14 @@ impl RuntimeActor {
                 result,
             })
         });
-        let user_append = append_mode.then_some(UserAppendControl {
+        let user_append = append_preparer.map(|preparer| UserAppendControl {
             tracked_input_ids: input_ids.iter().cloned().collect(),
             operation_input_ids: input_ids.clone(),
             operation_generation,
             dispatch_seq,
             sender: additional_tx,
             provider,
+            preparer,
             restart_requested: false,
         });
         StartResult::Running(Box::new(RunningOperation::user(
@@ -346,7 +351,7 @@ impl RuntimeActor {
         let Some(cancellation) = self.operation_cancellation.cancellation_for_start() else {
             return StartResult::Completed;
         };
-        let Some(mut companion) = self.companion.take() else {
+        let Some(mut companion) = self.take_companion_for_proactive() else {
             return StartResult::Completed;
         };
         if let Err(error) = companion.recover_active_turn_commit() {
@@ -482,38 +487,26 @@ impl RuntimeActor {
         result: Result<Box<OperationOutcome>, JoinError>,
         snapshot_tx: &watch::Sender<RuntimeSnapshot>,
     ) -> PendingUserDrain {
-        let append_restart_requested = operation.append_restart_requested();
-        let preempted_for_user = operation.was_preempted_for_user();
         let observer_operation = operation.is_observer();
         let operation_cancelled = operation.cancellation.is_cancelled();
         let observer_cancelled = observer_operation && operation_cancelled;
         let coo_cancelled = !observer_operation && operation_cancelled;
-        let config_update_cancelled = operation_cancelled
-            && operation.cancellation_reason() == Some(OperationCancellationReason::ConfigUpdate);
         let user_input_ids = operation.user_input_ids().to_vec();
-        let reply = operation.reply;
+        let agents_replaced = operation.agents_replaced;
         if observer_operation {
             self.observer_execution = None;
         }
-        if let Some(stop) = operation.relay_stop {
+        if let Some(stop) = &operation.relay_stop {
             stop.cancel();
         }
         let pending_user_drain = match result {
-            Ok(outcome) => {
-                self.apply_operation_outcome(
-                    *outcome,
-                    reply,
-                    append_restart_requested,
-                    preempted_for_user,
-                    config_update_cancelled,
-                    snapshot_tx,
-                )
-                .await
-            }
+            Ok(outcome) => self.apply_operation_outcome(*outcome, operation, snapshot_tx),
             Err(_) => {
-                self.agent_rebuild_pending = true;
+                if !agents_replaced {
+                    self.agent_rebuild_pending = true;
+                }
                 if user_input_ids.is_empty() {
-                    reply.send_closed();
+                    operation.reply.send_closed();
                 } else {
                     self.respond_user_waiters(&user_input_ids, Err(RuntimeError::Closed));
                 }
@@ -539,6 +532,9 @@ impl RuntimeActor {
                 PendingUserDrain::Unchanged
             }
         };
+        if agents_replaced && !observer_operation {
+            self.synchronize_replaced_companion_emotions(snapshot_tx);
+        }
         if coo_cancelled {
             self.operation_cancellation.renew_lane(OperationLane::Coo);
         }
@@ -546,6 +542,7 @@ impl RuntimeActor {
             self.operation_cancellation
                 .renew_lane(OperationLane::Observer);
         }
+        self.apply_returned_agent_config(!observer_operation, observer_operation, snapshot_tx);
         self.revision = self.revision.saturating_add(1);
         self.publish(snapshot_tx);
         pending_user_drain
@@ -554,13 +551,17 @@ impl RuntimeActor {
     pub(super) fn restore_cancelled_operation(
         &mut self,
         outcome: Box<OperationOutcome>,
+        agents_replaced: bool,
         snapshot_tx: &watch::Sender<RuntimeSnapshot>,
     ) {
+        let observer_operation = matches!(&*outcome, OperationOutcome::Observe { .. });
         match *outcome {
             OperationOutcome::Observe { observer, .. } => {
                 let mut observer = *observer;
                 observer.clear_execution_reporter();
-                self.observer = Some(observer);
+                if !agents_replaced {
+                    self.observer = Some(observer);
+                }
                 self.observer_execution = None;
             }
             OperationOutcome::CompanionObservations {
@@ -582,32 +583,55 @@ impl RuntimeActor {
                 }
                 self.companion_recovery_pending = companion.has_pending_proactive_observations();
                 self.companion_recovery_at = None;
-                self.companion = Some(companion);
+                if !agents_replaced {
+                    self.companion = Some(companion);
+                }
             }
             OperationOutcome::CompanionMailbox { companion, .. } => {
                 let mut companion = *companion;
                 companion.discard_provider_session();
-                self.companion = Some(companion);
+                if !agents_replaced {
+                    self.companion = Some(companion);
+                }
             }
             OperationOutcome::User { companion, .. } => {
                 let mut companion = *companion;
                 companion.discard_provider_session();
-                self.companion = Some(companion);
+                if !agents_replaced {
+                    self.companion = Some(companion);
+                }
                 self.active_user_message_id = None;
                 self.companion_draft = None;
                 self.user_work_pending = true;
             }
             OperationOutcome::Initialize { companion, .. } => {
-                self.companion = Some(*companion);
+                if !agents_replaced {
+                    self.companion = Some(*companion);
+                }
             }
             OperationOutcome::BuildAgents(_) => {}
-            OperationOutcome::Memory(memory) => {
-                self.memory = Some(*memory);
-            }
-            OperationOutcome::Consolidate { memory, .. } => {
-                self.memory = Some(*memory);
+            OperationOutcome::Memory(memory) | OperationOutcome::Consolidate { memory, .. } => {
+                if !agents_replaced {
+                    self.memory = Some(*memory);
+                }
             }
             OperationOutcome::JudgeFeed { .. } => {}
+        }
+        if agents_replaced && !observer_operation {
+            self.synchronize_replaced_companion_emotions(snapshot_tx);
+        }
+        self.apply_returned_agent_config(!observer_operation, observer_operation, snapshot_tx);
+    }
+
+    fn synchronize_replaced_companion_emotions(
+        &mut self,
+        snapshot_tx: &watch::Sender<RuntimeSnapshot>,
+    ) {
+        // A finishing turn can update the durable emotions after the new agent was installed.
+        if let Some(companion) = self.companion.as_ref() {
+            if let Err(error) = companion.synchronize_emotions() {
+                self.schedule_initialization_retry(initialization_error_kind(&error), snapshot_tx);
+            }
         }
     }
 
@@ -719,6 +743,7 @@ impl RuntimeActor {
         let judge_enabled = judge.enabled();
         if judge_enabled && !judge_follow {
             let judge = judge.clone();
+            let evaluation = judge.track_evaluation();
             // Move a capture owner into the future before detaching: it must also
             // survive when the observer finishes before the judge starts polling.
             let directories_for_judge = capture_directories.clone();
@@ -728,6 +753,7 @@ impl RuntimeActor {
             let scope_cancellation = self.watch_scope_cancellation();
             let scope_generation_for_judge = scope_generation.clone();
             tokio::spawn(async move {
+                let _evaluation = evaluation;
                 let current_generation =
                     scope_generation_for_judge.load(std::sync::atomic::Ordering::Acquire);
                 if frames_for_judge
@@ -750,9 +776,12 @@ impl RuntimeActor {
                 }
             });
         }
+        let follow_evaluation = (judge_follow && judge_enabled).then(|| judge.track_evaluation());
+        let observation_delivery = self.observation_delivery;
         let task = tokio::spawn(async move {
             let _capture_directories = capture_directories;
-            let (judge_decision, companion_delivery) = if judge_follow && judge_enabled {
+            let (judge_decision, companion_delivery) = if let Some(_evaluation) = follow_evaluation
+            {
                 let evaluation = judge
                     .evaluate(&frames, &audio, provider_cancellation.clone())
                     .await;
@@ -839,7 +868,8 @@ impl RuntimeActor {
                 microphone_commands,
                 judge_generation,
                 judge_decision,
-                companion_delivery,
+                companion_delivery: companion_delivery
+                    && observation_delivery == ObservationDelivery::Companion,
             })
         });
         StartResult::Running(Box::new(RunningOperation::linked(
@@ -895,7 +925,7 @@ impl RuntimeActor {
         };
         self.phase = RuntimePhase::Companion;
         self.publish(snapshot_tx);
-        let Some(mut companion) = self.companion.take() else {
+        let Some(mut companion) = self.take_companion_for_proactive() else {
             let _ = response.send(Err(RuntimeError::CompanionUnavailable));
             self.phase = RuntimePhase::Idle;
             self.revision = self.revision.saturating_add(1);
@@ -967,7 +997,7 @@ impl RuntimeActor {
         if let Some(observer) = self.observer.as_mut() {
             observer.retry_pending_outbox();
         }
-        let Some(mut companion) = self.companion.take() else {
+        let Some(mut companion) = self.take_companion_for_proactive() else {
             let _ = response.send(Err(RuntimeError::CompanionUnavailable));
             self.phase = RuntimePhase::Idle;
             self.revision = self.revision.saturating_add(1);
@@ -1061,15 +1091,18 @@ impl RuntimeActor {
         )))
     }
 
-    async fn apply_operation_outcome(
+    fn apply_operation_outcome(
         &mut self,
         outcome: OperationOutcome,
-        reply: OperationReply,
-        append_restart_requested: bool,
-        preempted_for_user: bool,
-        config_update_cancelled: bool,
+        operation: RunningOperation,
         snapshot_tx: &watch::Sender<RuntimeSnapshot>,
     ) -> PendingUserDrain {
+        let append_restart_requested = operation.append_restart_requested();
+        let preempted_for_user = operation.was_preempted_for_user();
+        let config_update_cancelled = operation.cancellation.is_cancelled()
+            && operation.cancellation_reason() == Some(OperationCancellationReason::ConfigUpdate);
+        let agents_replaced = operation.agents_replaced;
+        let reply = operation.reply;
         let mut pending_user_drain = PendingUserDrain::Unchanged;
         match outcome {
             OperationOutcome::Observe {
@@ -1085,7 +1118,9 @@ impl RuntimeActor {
                 if let Some(batch) = &mut microphone_commands {
                     batch.selected_ids = observer.take_microphone_command_ids();
                 }
-                self.observer = Some(observer);
+                if !agents_replaced {
+                    self.observer = Some(observer);
+                }
                 if let Ok(observation) = &result {
                     self.judge_trace_store.associate_observation(observation);
                 }
@@ -1105,11 +1140,6 @@ impl RuntimeActor {
                     }
                 } else {
                     match result {
-                        Ok(observation)
-                            if self.observation_delivery == ObservationDelivery::CallerOnly =>
-                        {
-                            Ok(observation)
-                        }
                         Ok(observation) if !companion_delivery => Ok(observation),
                         Ok(observation) => {
                             self.pending_observations.push(observation.clone());
@@ -1252,9 +1282,11 @@ impl RuntimeActor {
                                                     .any(|id| id == observation.id())
                                             });
                                             self.clear_non_user_error();
-                                            self.initialization_retry_at = None;
-                                            self.initialization_retry_delay =
-                                                Duration::from_secs(1);
+                                            if !agents_replaced {
+                                                self.initialization_retry_at = None;
+                                                self.initialization_retry_delay =
+                                                    Duration::from_secs(1);
+                                            }
                                             self.companion_recovery_at = companion
                                                 .proactive_retry_after()
                                                 .map(|delay| Instant::now() + delay);
@@ -1311,7 +1343,9 @@ impl RuntimeActor {
                             }
                         }
                     };
-                self.companion = Some(companion);
+                if !agents_replaced {
+                    self.companion = Some(companion);
+                }
                 if let OperationReply::CompanionObservation(response) = reply {
                     let _ = response.send(response_result);
                 }
@@ -1351,7 +1385,9 @@ impl RuntimeActor {
                     self.companion_recovery_at =
                         proactive_retry_after.map(|delay| Instant::now() + delay);
                 }
-                self.companion = Some(companion);
+                if !agents_replaced {
+                    self.companion = Some(companion);
+                }
                 if let OperationReply::Companion(response) = reply {
                     let _ = response.send(result.map(|decision| {
                         decision.unwrap_or_else(crate::companion::silent_response)
@@ -1535,7 +1571,9 @@ impl RuntimeActor {
                         Vec::new(),
                     );
                 }
-                self.companion = Some(companion);
+                if !agents_replaced {
+                    self.companion = Some(companion);
+                }
                 self.active_user_message_id = None;
                 self.companion_draft = None;
                 let pending_user_work = match self.companion.as_ref() {
@@ -1572,6 +1610,9 @@ impl RuntimeActor {
                 delivery_status_before,
                 result,
             } => {
+                if agents_replaced {
+                    return PendingUserDrain::Continue;
+                }
                 let delivery_status_after = companion.pending_delivery_status();
                 let result = result.and_then(|()| {
                     self.restore_cancelled_message_status(&companion)?;
@@ -1611,8 +1652,25 @@ impl RuntimeActor {
                     }
                 }
             }
+            OperationOutcome::BuildAgents(_) if agents_replaced => {}
             OperationOutcome::BuildAgents(result) => match result {
                 Ok(mut agents) => {
+                    let config = self.config.clone();
+                    if let Some(companion) = agents.companion.as_mut() {
+                        companion.set_proactive_work_offers_enabled(
+                            config.work.proactive_offers_enabled,
+                        );
+                    }
+                    if let Err(error) = self.reconcile_work_offers(
+                        &config,
+                        WorkOfferAgent::Replace(agents.companion.as_ref()),
+                    ) {
+                        self.schedule_initialization_retry(
+                            initialization_error_kind(&error),
+                            snapshot_tx,
+                        );
+                        return pending_user_drain;
+                    }
                     if preempted_for_user {
                         if let Some(companion) = agents.companion.as_mut() {
                             companion.discard_provider_session();
@@ -1624,8 +1682,7 @@ impl RuntimeActor {
                         self.companion_display_name = companion.display_name().to_owned();
                     }
                     self.companion = agents.companion.take();
-                    let config = self.config.clone();
-                    self.refresh_judge(&config).await;
+                    self.refresh_judge(&config, true);
                     self.refresh_user_preparer();
                     self.memory = agents.memory.take();
                     self.memory_run_at = self.memory.as_ref().map(|_| Instant::now());
@@ -1645,16 +1702,20 @@ impl RuntimeActor {
                 }
             },
             OperationOutcome::Memory(memory) => {
-                let retry_now = memory.was_preempted();
-                self.memory = Some(*memory);
-                self.memory_run_at = Some(if retry_now {
-                    Instant::now()
-                } else {
-                    Instant::now() + Duration::from_secs(60)
-                });
+                if !agents_replaced {
+                    let retry_now = memory.was_preempted();
+                    self.memory = Some(*memory);
+                    self.memory_run_at = Some(if retry_now {
+                        Instant::now()
+                    } else {
+                        Instant::now() + Duration::from_secs(60)
+                    });
+                }
             }
             OperationOutcome::Consolidate { memory, result } => {
-                self.memory = Some(*memory);
+                if !agents_replaced {
+                    self.memory = Some(*memory);
+                }
                 let result = result
                     .map(|_| {
                         self.revision = self.revision.saturating_add(1);
