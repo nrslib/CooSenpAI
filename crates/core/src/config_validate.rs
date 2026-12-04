@@ -1,6 +1,7 @@
 use super::{
     is_macos_shortcut_key, is_valid_avatar_path, is_valid_persona_name, issue, shortcut_identity,
-    Config, ConfigError, ConfigValidationIssue, CONFIG_VERSION, PENDING_DELIVERY_ITEM_MAX_BYTES,
+    validate_judge_timeout_ms, Config, ConfigError, ConfigValidationIssue, CONFIG_VERSION,
+    PENDING_DELIVERY_ITEM_MAX_BYTES,
 };
 use crate::companion_assertiveness::ASSERTIVENESS_LEVELS;
 use std::collections::HashSet;
@@ -513,7 +514,6 @@ fn validate_positive_fields(config: &Config, issues: &mut Vec<ConfigValidationIs
         ),
         ("watch.triggers.pollMs", config.watch.triggers.poll_ms),
         ("watch.ocrGate.timeoutMs", config.watch.ocr_gate.timeout_ms),
-        ("judge.timeoutMs", config.judge.timeout_ms),
         (
             "observer.vision.stallTimeoutMs",
             config.observer.vision.stall_timeout_ms,
@@ -932,6 +932,9 @@ fn validate_executables(config: &Config, issues: &mut Vec<ConfigValidationIssue>
 }
 
 fn validate_judge(config: &Config, issues: &mut Vec<ConfigValidationIssue>) {
+    if let Err(issue) = validate_judge_timeout_ms(Some(config.judge.timeout_ms)) {
+        issues.push(issue);
+    }
     if config.judge.modules.len() > 8 {
         issues.push(issue(
             "judge.modules",

@@ -40,6 +40,7 @@ pub const LEGACY_PROVIDER_TIMEOUT_MS: u64 = 120_000;
 pub const LEGACY_OBSERVER_DAILY_CALL_LIMIT: u32 = 120;
 pub const DEFAULT_COMPANION_TIMEOUT_MS: u64 = 1_800_000;
 pub const DEFAULT_OBSERVER_TIMEOUT_MS: u64 = 600_000;
+const MIN_JUDGE_TIMEOUT_MS: u64 = 100;
 pub const DEFAULT_OBSERVER_DAILY_CALL_LIMIT: u32 = 1_000;
 pub const PENDING_DELIVERY_ITEM_MAX_BYTES: usize = 1_052_672;
 pub const POPUP_QUICK_ACTION_LIMIT: usize = 12;
@@ -1218,6 +1219,17 @@ pub(super) fn issue(path: impl Into<String>, message: impl Into<String>) -> Conf
         path,
         message: message.into(),
     }
+}
+
+pub fn validate_judge_timeout_ms(timeout_ms: Option<u64>) -> Result<u64, ConfigValidationIssue> {
+    timeout_ms
+        .filter(|ms| *ms >= MIN_JUDGE_TIMEOUT_MS)
+        .ok_or_else(|| {
+            issue(
+                "judge.timeoutMs",
+                format!("{MIN_JUDGE_TIMEOUT_MS}以上の整数で指定してください。"),
+            )
+        })
 }
 
 pub(super) fn unknown_issue(

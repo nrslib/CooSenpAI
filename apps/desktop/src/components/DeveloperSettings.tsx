@@ -5,7 +5,7 @@ import { desktopApi } from "../ipc.js";
 import { useI18n } from "../i18n/index.js";
 import type { AppSnapshot } from "../types.js";
 import type { SettingsCategoryProps } from "./SettingsCategoryProps.js";
-import { BooleanInput, TextInput } from "./SettingsControls.js";
+import { BooleanInput, NumberInput, TextInput } from "./SettingsControls.js";
 import { SettingsSearchItem } from "../settings-search.js";
 import type { DebugWakeView } from "../useSettingsPresenter.js";
 
@@ -70,6 +70,7 @@ export function DeveloperSettings({ form, saving, update, errorFor, connectomeSt
         </label>
         <p className="field-help">{t("settings.developer.judgeFollowHelp")}</p>
       </SettingsSearchItem>
+      <NumberInput label={t("settings.developer.judgeTimeout")} path="judge.timeoutMs" min={100} value={form.judgeTimeoutMs} disabled={saving} errorFor={errorFor} update={(value) => update("judgeTimeoutMs", value)} />
       <SettingsSearchItem label={t("brain.title")} description={t("brain.developerDescription")}>
         <DeveloperBrainActivity />
       </SettingsSearchItem>

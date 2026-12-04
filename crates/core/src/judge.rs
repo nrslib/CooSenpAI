@@ -1169,20 +1169,37 @@ impl JudgeAgent {
         if self.transports.is_empty() {
             return JudgeEvaluation::pass_through();
         }
+        let started = tokio::time::Instant::now();
+        let mut helper_timings = HelperTimings::default();
+        let evaluation = self
+            .evaluate_input(&input_id, frames, audio, cancellation, &mut helper_timings)
+            .await;
+        self.log_evaluation_time(&input_id, started.elapsed(), &helper_timings);
+        evaluation
+    }
+
+    async fn evaluate_input(
+        &self,
+        input_id: &str,
+        frames: &[ObservationFrameInput],
+        audio: &[AudioObservation],
+        cancellation: CancellationToken,
+        helper_timings: &mut HelperTimings,
+    ) -> JudgeEvaluation {
         if let Some(reason) = input_insufficiency(frames, audio) {
-            let evaluation = self.input_hold(&input_id, reason);
-            let request = self.unavailable_request(&input_id, reason);
-            self.remember_trace(&input_id, &request, Vec::new(), evaluation.decision.clone())
+            let evaluation = self.input_hold(input_id, reason);
+            let request = self.unavailable_request(input_id, reason);
+            self.remember_trace(input_id, &request, Vec::new(), evaluation.decision.clone())
                 .await;
             return evaluation;
         }
         let request_id = Uuid::new_v4().to_string();
-        let request = match self.request_bytes(&request_id, &input_id, frames, audio) {
+        let request = match self.request_bytes(&request_id, input_id, frames, audio) {
             Ok(request) => request,
             Err(error) => {
-                let evaluation = self.fallback(&input_id, error.to_string());
-                let request = self.unavailable_request(&input_id, "request-build-failed");
-                self.remember_trace(&input_id, &request, Vec::new(), evaluation.decision.clone())
+                let evaluation = self.fallback(input_id, error.to_string());
+                let request = self.unavailable_request(input_id, "request-build-failed");
+                self.remember_trace(input_id, &request, Vec::new(), evaluation.decision.clone())
                     .await;
                 return evaluation;
             }
@@ -1190,9 +1207,9 @@ impl JudgeAgent {
         let request_value = match serde_json::from_slice::<Value>(&request) {
             Ok(value) => value,
             Err(error) => {
-                let evaluation = self.fallback(&input_id, error.to_string());
+                let evaluation = self.fallback(input_id, error.to_string());
                 self.remember_trace(
-                    &input_id,
+                    input_id,
                     &json!({
                         "v": JUDGE_PROTOCOL_VERSION,
                         "op": "evaluate",
@@ -1245,7 +1262,7 @@ impl JudgeAgent {
             for (_, transport, _) in &responses {
                 transport.reset().await;
             }
-            self.remember_trace(&input_id, &request_value, Vec::new(), None)
+            self.remember_trace(input_id, &request_value, Vec::new(), None)
                 .await;
             return JudgeEvaluation::pass_through();
         }
@@ -1256,7 +1273,14 @@ impl JudgeAgent {
             let (response, output) = match result {
                 Ok(stdout) => {
                     let response = first_json_value(&stdout);
-                    let output = self.parse_evaluation(&stdout, &request_id, &input_id);
+                    let output = self
+                        .parse_envelope(&stdout, &request_id)
+                        .and_then(|envelope| {
+                            if let Some(elapsed_ms) = envelope.valid_elapsed_ms() {
+                                helper_timings.evaluate.push((index, elapsed_ms));
+                            }
+                            Self::parse_evaluation(envelope, input_id)
+                        });
                     (response, output)
                 }
                 Err(error) => (None, Err(error)),
@@ -1270,15 +1294,20 @@ impl JudgeAgent {
                         error: None,
                     };
                     if let Some(update_token) = output.update_token.clone() {
-                        if let Err(error) = self
+                        let mut elapsed_ms = None;
+                        let result = self
                             .commit_update(
                                 &transport,
                                 &update_token,
                                 deadline,
                                 cancellation.clone(),
+                                &mut elapsed_ms,
                             )
-                            .await
-                        {
+                            .await;
+                        if let Some(elapsed_ms) = elapsed_ms {
+                            helper_timings.commit.push((index, elapsed_ms));
+                        }
+                        if let Err(error) = result {
                             if error.should_reset_transport() {
                                 transport.reset().await;
                             }
@@ -1294,7 +1323,7 @@ impl JudgeAgent {
                     for transport in &all_transports {
                         transport.reset().await;
                     }
-                    self.remember_trace(&input_id, &request_value, traces, None)
+                    self.remember_trace(input_id, &request_value, traces, None)
                         .await;
                     return JudgeEvaluation::pass_through();
                 }
@@ -1322,9 +1351,9 @@ impl JudgeAgent {
                     module_errors.join("; ")
                 )
             };
-            let evaluation = self.fallback(&input_id, reason);
+            let evaluation = self.fallback(input_id, reason);
             self.remember_trace(
-                &input_id,
+                input_id,
                 &request_value,
                 traces,
                 evaluation.decision.clone(),
@@ -1332,8 +1361,8 @@ impl JudgeAgent {
             .await;
             return evaluation;
         }
-        self.log_feed_metadata(&input_id, &evaluations);
-        let evaluation = match self.compose(&input_id, evaluations, module_errors.is_empty()) {
+        self.log_feed_metadata(input_id, &evaluations);
+        let evaluation = match self.compose(input_id, evaluations, module_errors.is_empty()) {
             Ok(mut decision) => {
                 decision.sequence = self.next_sequence();
                 decision.occurred_at = now_string();
@@ -1348,10 +1377,10 @@ impl JudgeAgent {
                     companion_delivery,
                 }
             }
-            Err(error) => self.fallback(&input_id, error),
+            Err(error) => self.fallback(input_id, error),
         };
         self.remember_trace(
-            &input_id,
+            input_id,
             &request_value,
             traces,
             evaluation.decision.clone(),
@@ -1366,6 +1395,7 @@ impl JudgeAgent {
         update_token: &str,
         deadline: tokio::time::Instant,
         cancellation: CancellationToken,
+        elapsed_ms: &mut Option<f64>,
     ) -> Result<(), JudgeError> {
         let request_id = Uuid::new_v4().to_string();
         let request = self.request_bytes_for_operation(
@@ -1377,6 +1407,7 @@ impl JudgeAgent {
             request_with_deadline(transport, request, deadline, cancellation, "学習更新の確定")
                 .await?;
         let response = self.parse_envelope(&stdout, &request_id)?;
+        *elapsed_ms = response.valid_elapsed_ms();
         if !response.ok {
             return Err(response.plugin_error("commit が拒否されました")?);
         }
@@ -1843,12 +1874,9 @@ impl JudgeAgent {
     }
 
     fn parse_evaluation(
-        &self,
-        stdout: &[u8],
-        request_id: &str,
+        response: PluginResponse,
         input_id: &str,
     ) -> Result<ModuleEvaluation, JudgeError> {
-        let response = self.parse_envelope(stdout, request_id)?;
         if !response.ok {
             return Err(response.plugin_error("evaluate が拒否されました")?);
         }
@@ -2209,6 +2237,34 @@ impl JudgeAgent {
         );
     }
 
+    fn log_evaluation_time(
+        &self,
+        input_id: &str,
+        elapsed: Duration,
+        helper_timings: &HelperTimings,
+    ) {
+        let Some(logger) = &self.logger else { return };
+        let mut message = format!(
+            "判断役の判定時間: input-id={input_id} elapsed-ms={}",
+            elapsed.as_millis()
+        );
+        for (key, timings) in [
+            ("helper-elapsed-ms", &helper_timings.evaluate),
+            ("helper-commit-elapsed-ms", &helper_timings.commit),
+        ] {
+            if timings.is_empty() {
+                continue;
+            }
+            let timings = timings
+                .iter()
+                .map(|(index, milliseconds)| format!("{index}:{milliseconds:.3}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            message.push_str(&format!(" {key}={timings}"));
+        }
+        let _ = logger.write("INFO", &message);
+    }
+
     fn log_feed(&self, event: &JudgeFeedEvent<'_>, revision: u64, applied: bool) {
         if let Some(logger) = &self.logger {
             let _ = logger.write(
@@ -2226,6 +2282,12 @@ impl JudgeAgent {
     }
 }
 
+#[derive(Default)]
+struct HelperTimings {
+    evaluate: Vec<(usize, f64)>,
+    commit: Vec<(usize, f64)>,
+}
+
 #[derive(Debug, Deserialize)]
 struct PluginResponse {
     v: u8,
@@ -2233,6 +2295,8 @@ struct PluginResponse {
     #[serde(default)]
     session: Option<String>,
     ok: bool,
+    #[serde(default)]
+    elapsed_ms: Option<Value>,
     #[serde(default)]
     result: Option<Value>,
     #[serde(default)]
@@ -2246,6 +2310,13 @@ struct PluginErrorEnvelope {
 }
 
 impl PluginResponse {
+    fn valid_elapsed_ms(&self) -> Option<f64> {
+        self.elapsed_ms
+            .as_ref()
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    }
+
     fn plugin_error(self, fallback: &str) -> Result<JudgeError, JudgeError> {
         let error = self
             .error

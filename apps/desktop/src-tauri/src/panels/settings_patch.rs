@@ -75,6 +75,7 @@ pub(super) fn category_for_issue(path: &str) -> &'static str {
             | "debug.enabled"
             | "debug.feedbackEnabled"
             | "audio.debugDumpDir"
+            | "judge.timeoutMs"
     ) {
         "developer"
     } else if belongs("work") {

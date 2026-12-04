@@ -10,7 +10,9 @@ use coosenpai_core::logging::FileLogger;
 use coosenpai_core::mailbox::Mailbox;
 use coosenpai_core::memory::{MemoryContext, MemoryService, MemoryStore};
 use coosenpai_core::observer::ObserverAgent;
-use coosenpai_core::onboarding::{TutorialPlaceholders, TutorialProvider, TutorialScript};
+use coosenpai_core::onboarding::{
+    OnboardingError, TutorialPlaceholders, TutorialProvider, TutorialScript,
+};
 use coosenpai_core::persona::{load_persona, PersonaProfile};
 use coosenpai_core::ports::{HelperResolverPort, ProviderApiKeyStore};
 use coosenpai_core::provider::{
@@ -632,8 +634,13 @@ impl DesktopRuntimeFactory {
                 )
             })?,
         };
-        let script = TutorialScript::load(path)
-            .map_err(|error| DesktopFactoryError::new("tutorial", error.to_string()))?;
+        let script = TutorialScript::load(path).map_err(|error| {
+            let message = match error {
+                OnboardingError::Invalid(_) => "チュートリアルの見出しが不正です".to_owned(),
+                error => error.to_string(),
+            };
+            DesktopFactoryError::new("tutorial", message)
+        })?;
         Ok(TutorialProvider::new_with_locale(
             script,
             placeholders,
@@ -1045,7 +1052,7 @@ fn parse_provider_name(section: &str, name: &str) -> Result<ProviderName, Deskto
     ProviderName::from_config_name(name).ok_or_else(|| {
         DesktopFactoryError::new(
             format!("{section}.provider"),
-            text(TextKey::FactoryProviderInvalid, Locale::Ja).replace("{name}", name),
+            text(TextKey::FactoryProviderInvalid, Locale::Ja),
         )
     })
 }

@@ -15,13 +15,14 @@ export function useSettingsDefaults(): CooSenpaiConfig | undefined {
   return useContext(SettingsDefaultsContext);
 }
 
-export function NumberInput({ label, path, value, update, errorFor, disabled }: {
+export function NumberInput({ label, path, value, update, errorFor, disabled, min }: {
   readonly label: string;
   readonly path: string;
   readonly value: string;
   readonly update: (value: string) => void;
   readonly errorFor: (path: string) => string | undefined;
   readonly disabled?: boolean;
+  readonly min?: number;
 }): ReactElement | null {
   const { locale, t } = useI18n();
   const defaults = useSettingsDefaults();
@@ -33,7 +34,7 @@ export function NumberInput({ label, path, value, update, errorFor, disabled }: 
     <label>
       <span>{label}{defaultValue === undefined ? "" : t("settings.controls.defaultValue", { value: defaultValue })}</span>
       {helpDescription === undefined ? null : <small>{helpDescription}</small>}
-      <input id={inputId(path)} type="number" value={value} disabled={disabled === true} onChange={(event) => update(event.target.value)} />
+      <input id={inputId(path)} type="number" min={min} value={value} disabled={disabled === true} onChange={(event) => update(event.target.value)} />
       {error === undefined ? null : <span className="field-error">{error}</span>}
     </label>
   </SettingsSearchItem>;

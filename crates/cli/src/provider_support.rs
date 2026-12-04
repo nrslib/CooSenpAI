@@ -17,7 +17,7 @@ pub(super) fn make_provider(
         "codex" => ProviderName::Codex,
         "claude" => ProviderName::Claude,
         "opencode" => ProviderName::Opencode,
-        _ => anyhow::bail!("provider が不正です: {name}"),
+        _ => anyhow::bail!("provider が不正です"),
     };
     let executable = resolve_executable(override_path.unwrap_or(name.as_str()), path_value)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;

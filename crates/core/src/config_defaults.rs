@@ -61,7 +61,7 @@ pub(super) fn default_companion_timeout() -> u64 {
     1_800_000
 }
 pub(super) fn default_judge_timeout() -> u64 {
-    3_000
+    20_000
 }
 pub(super) fn default_judge_weight() -> f64 {
     1.0

@@ -437,7 +437,7 @@ impl RuntimeActor {
             return;
         };
         if let Err(error) = companion.queue_observations_for_user(&durable_observations) {
-            self.schedule_initialization_retry(initialization_error_kind(&error), snapshot_tx);
+            self.retry_failed_initialization("pending-observations", &error, snapshot_tx);
             let _ = response.send(Err(RuntimeError::from(error)));
             return;
         }
@@ -958,6 +958,7 @@ impl RuntimeActor {
                 .build(&config)
                 .await
                 .map_err(RuntimeError::Factory)?;
+            self.record_provider_build_recovery();
             let next_companion = agents.companion.take().map(|companion| {
                 companion.with_proactive_work_offers_enabled(config.work.proactive_offers_enabled)
             });
@@ -1212,6 +1213,9 @@ impl RuntimeActor {
             self.operation_cancellation.renew();
         }
         self.revision = self.revision.saturating_add(1);
+        if self.companion.is_some() {
+            self.record_provider_build_recovery();
+        }
         Ok(self.revision)
     }
 

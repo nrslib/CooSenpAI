@@ -931,8 +931,8 @@ pub fn text(key: TextKey, locale: Locale) -> &'static str {
         (TextKey::FactoryModelInfoMissing, Locale::En) => "The provider has no model information.",
         (TextKey::FactoryConnectionEmpty, Locale::Ja) => "接続確認の応答が空でした",
         (TextKey::FactoryConnectionEmpty, Locale::En) => "The connection check returned an empty response.",
-        (TextKey::FactoryProviderInvalid, Locale::Ja) => "provider が不正です: {name}",
-        (TextKey::FactoryProviderInvalid, Locale::En) => "The provider is invalid: {name}",
+        (TextKey::FactoryProviderInvalid, Locale::Ja) => "provider が不正です",
+        (TextKey::FactoryProviderInvalid, Locale::En) => "The provider is invalid",
         (TextKey::FactoryPersonaLoadFailed, Locale::Ja) => "persona を読み込めません: {detail}",
         (TextKey::FactoryPersonaLoadFailed, Locale::En) => "Could not load the persona: {detail}",
         (TextKey::FactoryBuiltinPersonaMissing, Locale::Ja) => {
@@ -2337,6 +2337,7 @@ pub fn localize_factory_message(message: &str, locale: Locale) -> String {
         }
         "終了処理中です" => Some(TextKey::FactoryShutdown),
         "provider のモデル情報がありません" => Some(TextKey::FactoryModelInfoMissing),
+        "provider が不正です" => Some(TextKey::FactoryProviderInvalid),
         "接続確認の応答が空でした" => Some(TextKey::FactoryConnectionEmpty),
         "組み込み persona の場所がありません" => {
             Some(TextKey::FactoryBuiltinPersonaMissing)
@@ -2353,9 +2354,6 @@ pub fn localize_factory_message(message: &str, locale: Locale) -> String {
     };
     if let Some(key) = key {
         return text(key, locale).to_owned();
-    }
-    if let Some(name) = message.strip_prefix("provider が不正です: ") {
-        return text(TextKey::FactoryProviderInvalid, locale).replace("{name}", name);
     }
     if let Some(detail) = message.strip_prefix("persona を読み込めません: ") {
         return text(TextKey::FactoryPersonaLoadFailed, locale).replace("{detail}", detail);

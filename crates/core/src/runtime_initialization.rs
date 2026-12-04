@@ -1,6 +1,92 @@
 use super::*;
 
 impl RuntimeActor {
+    pub(super) fn record_provider_build_failure(&mut self, reason: &str) {
+        match &mut self.provider_build_status {
+            ProviderBuildStatus::Failed { failures, .. } => {
+                *failures = failures.saturating_add(1);
+            }
+            status => {
+                *status = ProviderBuildStatus::Failed {
+                    since: Instant::now(),
+                    failures: 1,
+                };
+            }
+        }
+        if let Some(logger) = &self.logger {
+            let _ = logger.write(
+                "WARN",
+                &format!(
+                    "provider の構成に失敗しました: error-type=provider-build reason={reason:?}"
+                ),
+            );
+        }
+    }
+
+    pub(super) fn record_provider_build_recovery(&mut self) {
+        if let ProviderBuildStatus::Failed { since, failures } = self.provider_build_status {
+            self.provider_build_status = ProviderBuildStatus::RecoveredBeforeInitialization;
+            if let Some(logger) = &self.logger {
+                let _ = logger.write(
+                    "INFO",
+                    &format!(
+                        "provider の構成が回復しました: failures={failures} elapsed-seconds={:.3}",
+                        since.elapsed().as_secs_f64()
+                    ),
+                );
+            }
+        }
+    }
+
+    pub(super) fn retry_failed_initialization(
+        &mut self,
+        stage: &str,
+        error: &CompanionError,
+        snapshot_tx: &watch::Sender<RuntimeSnapshot>,
+    ) {
+        let kind = initialization_error_kind(error);
+        if let Some(logger) = &self.logger {
+            let reason = match error {
+                CompanionError::Cancelled => "cancelled".to_owned(),
+                CompanionError::Provider(error) => error.kind.as_str().to_owned(),
+                CompanionError::Mailbox(error)
+                | CompanionError::Outbox(crate::outbox::OutboxError::Mailbox(error)) => {
+                    error.reason().to_owned()
+                }
+                CompanionError::Log(error)
+                | CompanionError::Outbox(crate::outbox::OutboxError::Io(error)) => {
+                    format!("io-{:?}", error.kind())
+                }
+                CompanionError::Persistence(error)
+                | CompanionError::Outbox(crate::outbox::OutboxError::Persistence(error)) => {
+                    match error {
+                        crate::persistence::PersistenceError::Io(error) => {
+                            format!("io-{:?}", error.kind())
+                        }
+                        crate::persistence::PersistenceError::Json(_) => "invalid-json".to_owned(),
+                        crate::persistence::PersistenceError::Invalid(_) => {
+                            "invalid-data".to_owned()
+                        }
+                        crate::persistence::PersistenceError::AlreadyLocked => {
+                            "already-locked".to_owned()
+                        }
+                    }
+                }
+                CompanionError::Outbox(crate::outbox::OutboxError::Json(_))
+                | CompanionError::Json(_) => "invalid-json".to_owned(),
+                CompanionError::Outbox(crate::outbox::OutboxError::Invalid) => {
+                    "invalid-entry".to_owned()
+                }
+                _ => kind.as_str().to_owned(),
+            };
+            let _ = logger.write(
+                "WARN",
+                &format!("companion の保留観察の初期化に失敗しました: error-type=initialization stage={stage} kind={} reason={reason}", kind.as_str()),
+            );
+        }
+        self.schedule_initialization_retry(kind, snapshot_tx);
+    }
+
     pub(super) fn reset_companion_emotions(&mut self) -> Result<(), RuntimeError> {
         self.user_preparer
             .read()

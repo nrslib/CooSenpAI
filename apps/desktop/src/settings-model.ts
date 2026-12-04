@@ -42,7 +42,7 @@ const CONTROL_PATHS = new Set<string>([
   "observer.vision.provider", "observer.vision.model", "observer.vision.fastMode",
   "observer.vision.dailyCallLimit",
   "observer.hearing.provider", "observer.hearing.model", "observer.hearing.fastMode", "observer.hearing.dailyCallLimit",
-  "judge.follow",
+  "judge.follow", "judge.timeoutMs",
   // Keep resolving issue paths emitted by legacy flat configuration files.
   "observer.provider", "observer.model", "observer.dailyCallLimit",
   "companion.provider", "companion.model", "companion.fastMode", "companion.proactiveModel", "companion.proactiveFastMode", "companion.dailyProactiveLimit",

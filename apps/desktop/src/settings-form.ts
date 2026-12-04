@@ -141,6 +141,7 @@ export interface FormState {
   debugEnabled: boolean;
   feedbackEnabled: boolean;
   judgeFollow: boolean;
+  judgeTimeoutMs: string;
   judgeBundledConnectome: boolean;
   checkForUpdates: boolean;
   launchAtLogin: boolean;
@@ -168,7 +169,7 @@ const pageFields: Readonly<Record<SettingsCategory, readonly ConfigFormKey[]>> =
   ],
   shortcuts: ["captureShortcut", "microphoneShortcut", "togglePanelShortcut", "toggleAvatarShortcut", "toggleWatchShortcut", "sendTextShortcut", "copyLastReplyShortcut", "sendKey"],
   setup: [],
-  developer: ["ocrGateExecutable", "observerExecutable", "hearingExecutable", "companionExecutable", "debugEnabled", "feedbackEnabled", "audioDebugDumpDir", "judgeFollow", "judgeBundledConnectome"],
+  developer: ["ocrGateExecutable", "observerExecutable", "hearingExecutable", "companionExecutable", "debugEnabled", "feedbackEnabled", "audioDebugDumpDir", "judgeFollow", "judgeBundledConnectome", "judgeTimeoutMs"],
 };
 
 const globalSettingsFields = ["watchEnabled", "audioEnabled"] as const satisfies readonly ConfigFormKey[];
@@ -197,6 +198,7 @@ export const tuningHelp: Readonly<Record<string, { readonly defaultValue: string
   "observer.vision.fastMode": { defaultValue: "disabled", descriptionKey: "settings.tuning.fastMode" },
   "observer.hearing.fastMode": { defaultValue: "disabled", descriptionKey: "settings.tuning.fastMode" },
   "companion.fastMode": { defaultValue: "disabled", descriptionKey: "settings.tuning.fastMode" },
+  "judge.timeoutMs": { defaultValue: "20000", descriptionKey: "settings.developer.judgeTimeoutHelp" },
 };
 
 export function toForm(config: CooSenpaiConfig, avatarImageLoadFailed: boolean): FormState {
@@ -265,6 +267,7 @@ export function toForm(config: CooSenpaiConfig, avatarImageLoadFailed: boolean):
     debugEnabled: config.debug.enabled,
     feedbackEnabled: config.debug.feedbackEnabled,
     judgeFollow: config.judge?.follow ?? false,
+    judgeTimeoutMs: String(config.judge?.timeoutMs ?? 20_000),
     judgeBundledConnectome: config.judge?.bundledConnectome === "on",
     checkForUpdates: config.app.checkForUpdates,
     launchAtLogin: config.app.launchAtLogin,
@@ -375,7 +378,11 @@ export function toPatch(form: FormState): ConfigPatch {
       reminders: form.reminders,
       proactiveQuietMinutes: Number(form.proactiveQuietMinutes),
     },
-    judge: { follow: form.judgeFollow, bundledConnectome: form.judgeBundledConnectome ? "on" : "off" },
+    judge: {
+      follow: form.judgeFollow,
+      bundledConnectome: form.judgeBundledConnectome ? "on" : "off",
+      timeoutMs: Number(form.judgeTimeoutMs),
+    },
     memory: {
       enabled: form.memoryEnabled,
       providerConsent: form.memoryProviderConsent,

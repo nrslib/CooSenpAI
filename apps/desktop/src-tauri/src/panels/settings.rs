@@ -1,5 +1,6 @@
 use super::*;
 use crate::commands_speaker::SpeakerDirectory;
+use coosenpai_core::config::{validate_judge_timeout_ms, ConfigValidationIssue};
 use coosenpai_core::locale::{text, Locale, TextKey};
 use coosenpai_core::ports::RunningApplication;
 use serde_json::json;
@@ -371,8 +372,15 @@ impl SettingsPresenter {
         self.view()
     }
     fn view(&self) -> Value {
+        let candidate = self.candidate();
+        let mut issues = self.issues.clone();
+        if let Some(issue) = Self::judge_timeout_issue(&candidate) {
+            let locale = Locale::from_config(self.base["ui"]["language"].as_str().unwrap_or("ja"));
+            issues.retain(|previous| previous["path"] != issue.path.as_str());
+            issues.insert(0, json!(issue.localized(locale)));
+        }
         json!({"dirty":self.dirty(),"saving":self.saving.is_some(),"saved":self.saved,
-        "issues":self.issues,"externalChanges":self.external,"discardConfirmOpen":self.discard,
+        "issues":issues,"externalChanges":self.external,"discardConfirmOpen":self.discard,
         "confirmation":self.confirmation,"activeCategory":self.category.as_deref().unwrap_or("general"),
         "resetScope":self.reset_scope,"resetCategory":self.reset_category,"canUndoReset":self.reset_undo.is_some(),
         "defaultConfig":default_config_value(),
@@ -381,7 +389,7 @@ impl SettingsPresenter {
         "vrmControlsOpen":self.vrm_open,"closing":self.closing.is_some(),"escapeEnabled":self.escape_enabled(),
         "feedbackExport":{"busy":self.feedback_export.is_some(),"path":self.feedback_export_path,"error":self.feedback_export_error},
         "debugWake":self.debug_wake.view(),
-        "appPicker":self.app_picker.view(&self.candidate()),
+        "appPicker":self.app_picker.view(&candidate),
         "speakerManagement":{
             "loading":self.speaker.directory_loading.is_some(),
             "directoryError":self.speaker.directory_error,
@@ -440,6 +448,10 @@ impl SettingsPresenter {
     }
     fn candidate(&self) -> Value {
         fields::candidate(&self.base, &self.base_fields, &self.draft.fields)
+    }
+    fn judge_timeout_issue(candidate: &Value) -> Option<ConfigValidationIssue> {
+        let timeout = candidate["judge"].get("timeoutMs")?;
+        validate_judge_timeout_ms(timeout.as_u64()).err()
     }
     fn dirty(&self) -> bool {
         self.draft.avatar_image.is_some() || self.draft.fields != self.base_fields
@@ -529,7 +541,11 @@ impl SettingsPresenter {
         match name {
             "snapshot" => self.observe(decode(value)?, io, false)?,
             "save" if self.saving.is_none() && self.closing.is_none() && self.dirty() => {
-                let mut patch = patch::changed(&self.base, &self.candidate());
+                let candidate = self.candidate();
+                if Self::judge_timeout_issue(&candidate).is_some() {
+                    return Ok(());
+                }
+                let mut patch = patch::changed(&self.base, &candidate);
                 if self.draft.avatar_image.is_some() {
                     patch = patch::merge(&patch, &json!({"ui":{"avatarPath":"state/avatar.png"}}));
                 }

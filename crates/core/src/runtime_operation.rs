@@ -93,7 +93,7 @@ impl RuntimeActor {
             return StartResult::Completed;
         };
         if let Err(error) = companion.recover_active_turn_commit() {
-            self.schedule_initialization_retry(initialization_error_kind(&error), snapshot_tx);
+            self.retry_failed_initialization("active-turn-recovery", &error, snapshot_tx);
             self.companion = Some(companion);
             return StartResult::Completed;
         }
@@ -355,7 +355,7 @@ impl RuntimeActor {
             return StartResult::Completed;
         };
         if let Err(error) = companion.recover_active_turn_commit() {
-            self.schedule_initialization_retry(initialization_error_kind(&error), snapshot_tx);
+            self.retry_failed_initialization("active-turn-recovery", &error, snapshot_tx);
             self.companion = Some(companion);
             return StartResult::Completed;
         }
@@ -368,7 +368,7 @@ impl RuntimeActor {
             }
             Err(error) => {
                 self.companion = Some(companion);
-                self.schedule_initialization_retry(initialization_error_kind(&error), snapshot_tx);
+                self.retry_failed_initialization("pending-observations", &error, snapshot_tx);
                 return StartResult::Completed;
             }
         };
@@ -501,7 +501,21 @@ impl RuntimeActor {
         }
         let pending_user_drain = match result {
             Ok(outcome) => self.apply_operation_outcome(*outcome, operation, snapshot_tx),
-            Err(_) => {
+            Err(error) => {
+                if let Some(logger) = &self.logger {
+                    let reason = if error.is_panic() {
+                        "panic"
+                    } else {
+                        "cancelled"
+                    };
+                    let _ = logger.write(
+                        "WARN",
+                        &format!(
+                            "provider 操作が異常終了しました: operation={} reason={reason}",
+                            operation.kind_label()
+                        ),
+                    );
+                }
                 if !agents_replaced {
                     self.agent_rebuild_pending = true;
                 }
@@ -573,10 +587,7 @@ impl RuntimeActor {
                         &candidate.observations,
                         &candidate.consumed_observations,
                     ) {
-                        self.schedule_initialization_retry(
-                            initialization_error_kind(&error),
-                            snapshot_tx,
-                        );
+                        self.retry_failed_initialization("proactive-discard", &error, snapshot_tx);
                     }
                 } else {
                     companion.discard_provider_session();
@@ -630,7 +641,7 @@ impl RuntimeActor {
         // A finishing turn can update the durable emotions after the new agent was installed.
         if let Some(companion) = self.companion.as_ref() {
             if let Err(error) = companion.synchronize_emotions() {
-                self.schedule_initialization_retry(initialization_error_kind(&error), snapshot_tx);
+                self.retry_failed_initialization("companion-emotions", &error, snapshot_tx);
             }
         }
     }
@@ -1147,8 +1158,9 @@ impl RuntimeActor {
                                 if let Err(error) = companion
                                     .queue_observations_for_user(std::slice::from_ref(&observation))
                                 {
-                                    self.schedule_initialization_retry(
-                                        initialization_error_kind(&error),
+                                    self.retry_failed_initialization(
+                                        "pending-observations",
+                                        &error,
                                         snapshot_tx,
                                     );
                                     Err(RuntimeError::from(error))
@@ -1184,8 +1196,9 @@ impl RuntimeActor {
                                 &candidate.observations,
                                 &candidate.consumed_observations,
                             ) {
-                                self.schedule_initialization_retry(
-                                    initialization_error_kind(&error),
+                                self.retry_failed_initialization(
+                                    "proactive-discard",
+                                    &error,
                                     snapshot_tx,
                                 );
                             }
@@ -1204,8 +1217,9 @@ impl RuntimeActor {
                                 &candidate.observations,
                                 &candidate.consumed_observations,
                             ) {
-                                self.schedule_initialization_retry(
-                                    initialization_error_kind(&error),
+                                self.retry_failed_initialization(
+                                    "proactive-discard",
+                                    &error,
                                     snapshot_tx,
                                 );
                             }
@@ -1321,8 +1335,9 @@ impl RuntimeActor {
                                                     &candidate_consumed_observations,
                                                 )
                                             {
-                                                self.schedule_initialization_retry(
-                                                    initialization_error_kind(&restore_error),
+                                                self.retry_failed_initialization(
+                                                    "proactive-discard",
+                                                    &restore_error,
                                                     snapshot_tx,
                                                 );
                                             }
@@ -1334,8 +1349,9 @@ impl RuntimeActor {
                             Err(error) => {
                                 companion.discard_provider_session();
                                 if let RuntimeError::Companion(companion_error) = &error {
-                                    self.schedule_initialization_retry(
-                                        initialization_error_kind(companion_error),
+                                    self.retry_failed_initialization(
+                                        "proactive-observations",
+                                        companion_error,
                                         snapshot_tx,
                                     );
                                 }
@@ -1626,9 +1642,9 @@ impl RuntimeActor {
                 match result {
                     Ok(()) => {
                         pending_user_drain = PendingUserDrain::Continue;
-                        if self.provider_build_failed {
+                        if !matches!(self.provider_build_status, ProviderBuildStatus::Ready) {
                             self.clear_non_user_error();
-                            self.provider_build_failed = false;
+                            self.provider_build_status = ProviderBuildStatus::Ready;
                         }
                         self.companion_recovery_pending = true;
                         self.initialization_retry_at = None;
@@ -1639,22 +1655,14 @@ impl RuntimeActor {
                     }
                     Err(error) => {
                         pending_user_drain = PendingUserDrain::Continue;
-                        if let Some(logger) = &self.logger {
-                            let _ = logger.write(
-                                "WARN",
-                                "companion の保留観察の初期化に失敗しました: error-type=initialization",
-                            );
-                        }
-                        self.schedule_initialization_retry(
-                            initialization_error_kind(&error),
-                            snapshot_tx,
-                        );
+                        self.retry_failed_initialization("companion", &error, snapshot_tx);
                     }
                 }
             }
             OperationOutcome::BuildAgents(_) if agents_replaced => {}
             OperationOutcome::BuildAgents(result) => match result {
                 Ok(mut agents) => {
+                    self.record_provider_build_recovery();
                     let config = self.config.clone();
                     if let Some(companion) = agents.companion.as_mut() {
                         companion.set_proactive_work_offers_enabled(
@@ -1665,10 +1673,7 @@ impl RuntimeActor {
                         &config,
                         WorkOfferAgent::Replace(agents.companion.as_ref()),
                     ) {
-                        self.schedule_initialization_retry(
-                            initialization_error_kind(&error),
-                            snapshot_tx,
-                        );
+                        self.retry_failed_initialization("work-offers", &error, snapshot_tx);
                         return pending_user_drain;
                     }
                     if preempted_for_user {
@@ -1690,14 +1695,8 @@ impl RuntimeActor {
                     self.user_commands_blocked = false;
                     self.initialization_retry_at = Some(Instant::now());
                 }
-                Err(_) => {
-                    self.provider_build_failed = true;
-                    if let Some(logger) = &self.logger {
-                        let _ = logger.write(
-                            "WARN",
-                            "provider の構成に失敗しました: error-type=provider-build",
-                        );
-                    }
+                Err(reason) => {
+                    self.record_provider_build_failure(&reason);
                     self.schedule_initialization_retry(RuntimeErrorKind::Provider, snapshot_tx);
                 }
             },

@@ -360,34 +360,38 @@ pub async fn validate_node_version(
             cancellation,
         )
         .await
-        .map_err(|_| node_version_error())?;
+        .map_err(|error| node_version_error(&format!("version-check-failed: {error}")))?;
     if output.status != Some(0) {
-        return Err(node_version_error());
+        return Err(node_version_error(&format!(
+            "exit-status={:?}",
+            output.status
+        )));
     }
-    let version = std::str::from_utf8(&output.stdout).map_err(|_| node_version_error())?;
+    let invalid_version = || node_version_error("invalid-version-output");
+    let version = std::str::from_utf8(&output.stdout).map_err(|_| invalid_version())?;
     let mut segments = version
         .trim()
         .strip_prefix('v')
-        .ok_or_else(node_version_error)?
+        .ok_or_else(invalid_version)?
         .split('.');
     let major = segments
         .next()
         .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(node_version_error)?;
+        .ok_or_else(invalid_version)?;
     let minor = segments
         .next()
         .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(node_version_error)?;
+        .ok_or_else(invalid_version)?;
     if major < 18 || (major == 18 && minor < 14) {
-        return Err(node_version_error());
+        return Err(node_version_error("version-too-old"));
     }
     Ok(())
 }
 
-fn node_version_error() -> ProviderError {
+fn node_version_error(reason: &str) -> ProviderError {
     ProviderError {
         kind: ProviderErrorKind::Unsupported,
-        message: "Node.js 18.14.0 以上が必要です。".to_owned(),
+        message: format!("Node.js 18.14.0 以上が必要です。 reason={reason}"),
     }
 }
 

@@ -3,7 +3,9 @@ mod hearing_process;
 
 use crate::hearing_command::{run_hearing_helper_command, HearingHelperCommandError};
 use async_trait::async_trait;
-use coosenpai_core::interactive_process::{InteractiveProcess, InteractiveProcessRequest};
+use coosenpai_core::interactive_process::{
+    InteractiveProcess, InteractiveProcessError, InteractiveProcessRequest,
+};
 use coosenpai_core::ports::{
     HearingCommand, HearingEvent, HearingPort, HearingSession, HearingSourceState,
     HearingStartOptions, HearingStopStatus, PortError, RuntimeLogger,
@@ -141,7 +143,21 @@ impl HearingPort for MacHearing {
             .await;
             let (initial_process, initial_error) = match initial_process {
                 Ok(process) => (Some(process), None),
-                Err(error) => (None, Some(process_error(error))),
+                Err(error) => {
+                    let reason = match &error {
+                        InteractiveProcessError::Spawn(io) | InteractiveProcessError::Io(io) => {
+                            format!("io-{:?}", io.kind())
+                        }
+                        InteractiveProcessError::OutputLimit => "output-limit".to_owned(),
+                        InteractiveProcessError::Closed => "closed".to_owned(),
+                        InteractiveProcessError::Cancelled => "cancelled".to_owned(),
+                    };
+                    let _ = self.logger.write(
+                        "WARN",
+                        &format!("聴覚観察 helper を起動できません: source={source:?} stage=spawn reason={reason}"),
+                    );
+                    (None, Some(process_error(error)))
+                }
             };
             if let Some(process) = initial_process.as_ref() {
                 register_helper(source, process.control(), &active_helpers).await;

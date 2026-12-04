@@ -1,10 +1,11 @@
-use super::defaults::default_observer_daily_limit;
+use super::defaults::{default_judge_timeout, default_observer_daily_limit};
 use super::{
-    issue, AgentConfig, AppConfig, AudioConfig, BatteryConfig, BubbleConfig, CaptureAllowedApp,
-    CaptureAllowlist, CaptureConfig, ChatConfig, CompanionConfig, Config, ConfigError,
-    ConfigValidationIssue, DebugConfig, JudgeComposition, JudgeConfig, JudgeModuleConfig,
-    MemoryConfig, NotificationConfig, ObserverConfig, ObserverProfile, OcrGateConfig, PopupConfig,
-    RetentionConfig, SpeechConfig, TriggerConfig, UiConfig, VoiceOutputConfig, WatchConfig,
+    issue, validate_judge_timeout_ms, AgentConfig, AppConfig, AudioConfig, BatteryConfig,
+    BubbleConfig, CaptureAllowedApp, CaptureAllowlist, CaptureConfig, ChatConfig, CompanionConfig,
+    Config, ConfigError, ConfigValidationIssue, DebugConfig, JudgeComposition, JudgeConfig,
+    JudgeModuleConfig, MemoryConfig, NotificationConfig, ObserverConfig, ObserverProfile,
+    OcrGateConfig, PopupConfig, RetentionConfig, SpeechConfig, TriggerConfig, UiConfig,
+    VoiceOutputConfig, WatchConfig, MIN_JUDGE_TIMEOUT_MS,
 };
 use crate::companion_assertiveness::ASSERTIVENESS_LEVELS;
 #[path = "config_parse_helpers.rs"]
@@ -53,6 +54,13 @@ pub(super) fn normalize_legacy_file(mut value: Value) -> (Value, Vec<ConfigValid
     }
     if let Some(bubble) = root.get_mut("bubble").and_then(Value::as_object_mut) {
         bubble.remove("alwaysShow");
+    }
+    if let Some(timeout) = root
+        .get_mut("judge")
+        .and_then(|judge| judge.get_mut("timeoutMs"))
+        .filter(|timeout| timeout.as_u64().is_some_and(|ms| ms < MIN_JUDGE_TIMEOUT_MS))
+    {
+        *timeout = Value::from(MIN_JUDGE_TIMEOUT_MS);
     }
 
     let Some(observer) = root.get_mut("observer") else {
@@ -452,7 +460,16 @@ fn parse_judge(
             "on" => super::BundledConnectome::On,
             _ => super::BundledConnectome::Off,
         },
-        timeout_ms: positive_u64(object, "timeoutMs", 3_000, "judge.timeoutMs", issues),
+        timeout_ms: match object.get("timeoutMs") {
+            None => default_judge_timeout(),
+            Some(value) => match validate_judge_timeout_ms(value.as_u64()) {
+                Ok(ms) => ms,
+                Err(issue) => {
+                    issues.push(issue);
+                    default_judge_timeout()
+                }
+            },
+        },
     }
 }
 

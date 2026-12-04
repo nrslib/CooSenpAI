@@ -14,6 +14,9 @@ use std::time::UNIX_EPOCH;
 pub(crate) const ARTIFACT_NAME: &str = "malecns-frozen-response-learning-artifact-r14.json";
 const HELPER_NAME: &str = "coosenpai-connectome";
 const VERIFICATION_STAMP: &str = ".rate-full-verified.json";
+const RATE_HELPER_RESPONSE_BUDGET_DIVISOR: u64 = 10;
+const RATE_HELPER_MAX_RESPONSE_BUDGET_MS: u64 = 100;
+const RATE_HELPER_EVALUATE_AND_COMMIT_REQUEST_COUNT: u64 = 2;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct FileStamp {
@@ -264,7 +267,12 @@ fn module_for_pack(
     artifact: &Path,
     pack: &Path,
     state_dir: &Path,
+    judge_timeout_ms: u64,
 ) -> JudgeModuleConfig {
+    let response_budget_ms = (judge_timeout_ms / RATE_HELPER_RESPONSE_BUDGET_DIVISOR)
+        .clamp(1, RATE_HELPER_MAX_RESPONSE_BUDGET_MS);
+    let helper_timeout_ms = judge_timeout_ms.saturating_sub(response_budget_ms)
+        / RATE_HELPER_EVALUATE_AND_COMMIT_REQUEST_COUNT;
     let mut environment = BTreeMap::new();
     environment.insert(
         "HABITUA_RATE_STATE".to_owned(),
@@ -281,6 +289,8 @@ fn module_for_pack(
             artifact.to_string_lossy().into_owned(),
             "--pack".to_owned(),
             pack.to_string_lossy().into_owned(),
+            "--timeout-ms".to_owned(),
+            helper_timeout_ms.to_string(),
         ],
         environment,
         weight: 1.0,
@@ -403,9 +413,13 @@ fn resolve_with_stamp(
             )
         }
     };
-    judge
-        .modules
-        .push(module_for_pack(&helper, &artifact_path, &pack, &state_dir));
+    judge.modules.push(module_for_pack(
+        &helper,
+        &artifact_path,
+        &pack,
+        &state_dir,
+        judge.timeout_ms,
+    ));
     // 同梱は単独の判断役なので、保存された複数モジュール用の合成方式を適用しない。
     judge.composition = JudgeComposition::Single;
     let mut resolved_config = config.clone();

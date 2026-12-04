@@ -345,6 +345,7 @@ pub enum ObservationDelivery {
 
 #[async_trait]
 pub trait RuntimeFactory: Send + Sync {
+    /// エラーは運用ログに記録するため、認証情報・環境変数の値・外部プロセスの生出力を含めない。
     async fn build(&self, config: &Config) -> Result<RuntimeAgents, String>;
 
     async fn build_preserving_operations(&self, config: &Config) -> Result<RuntimeAgents, String> {

@@ -194,7 +194,8 @@ impl RuntimeActor {
     }
 
     pub(super) fn hearing_session_provider_build_failed(&self) -> bool {
-        self.provider_build_failed && self.user_preparer.read().is_ok_and(|slot| slot.is_none())
+        !matches!(self.provider_build_status, ProviderBuildStatus::Ready)
+            && self.user_preparer.read().is_ok_and(|slot| slot.is_none())
     }
 
     fn begin_hearing_session(
@@ -205,16 +206,34 @@ impl RuntimeActor {
         if cancellation.is_cancelled() {
             return Err(RuntimeError::Closed);
         }
-        let preparer = self
-            .user_preparer
-            .read()
-            .map_err(|_| RuntimeError::CompanionUnavailable)?;
-        let preparer = preparer
-            .as_ref()
-            .ok_or(RuntimeError::CompanionUnavailable)?;
+        let preparer = self.user_preparer.read().map_err(|_| {
+            self.hearing_companion_unavailable(generation, "preparer-lock-poisoned")
+        })?;
+        let preparer = preparer.as_ref().ok_or_else(|| {
+            let reason = if matches!(
+                self.provider_build_status,
+                ProviderBuildStatus::Failed { .. }
+            ) {
+                "provider-build"
+            } else {
+                "preparer-missing"
+            };
+            self.hearing_companion_unavailable(generation, reason)
+        })?;
         let session_id = preparer.begin_hearing_context(generation, cancellation)?;
         let ingestion = preparer.hearing_audio_ingestion(session_id.clone());
         Ok((session_id, ingestion))
+    }
+
+    fn hearing_companion_unavailable(&self, generation: u64, reason: &str) -> RuntimeError {
+        let error = RuntimeError::CompanionUnavailable;
+        if let Some(logger) = &self.logger {
+            let _ = logger.write(
+                "WARN",
+                &format!("聴覚観察を開始できません: stage=audio-context generation={generation} reason={reason} message={error}"),
+            );
+        }
+        error
     }
 }
 

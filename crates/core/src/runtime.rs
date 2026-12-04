@@ -374,6 +374,13 @@ impl RuntimeHandle {
     }
 }
 
+enum ProviderBuildStatus {
+    Ready,
+    Failed { since: Instant, failures: u64 },
+    // provider 構築が成功しても、既存の失敗表示は companion 初期化まで保持する。
+    RecoveredBeforeInitialization,
+}
+
 pub struct RuntimeActor {
     observer: Option<ObserverAgent>,
     judge: std::sync::Arc<JudgeAgent>,
@@ -394,7 +401,7 @@ pub struct RuntimeActor {
     user_retry_delay: Duration,
     last_error: Option<RuntimeLastError>,
     suppressed_terminal_user_failure_ids: HashSet<String>,
-    provider_build_failed: bool,
+    provider_build_status: ProviderBuildStatus,
     memory: Option<MemoryService>,
     memory_run_at: Option<Instant>,
     operation_cancellation: std::sync::Arc<OperationCancellation>,
@@ -757,7 +764,7 @@ impl RuntimeActor {
                 user_retry_delay: Duration::from_secs(1),
                 last_error: initial_error,
                 suppressed_terminal_user_failure_ids: HashSet::new(),
-                provider_build_failed: false,
+                provider_build_status: ProviderBuildStatus::Ready,
                 memory_run_at: memory.as_ref().map(|_| Instant::now()),
                 memory,
                 operation_cancellation: actor_operation_cancellation,

@@ -294,6 +294,14 @@ impl DesktopState {
                 cancellation.clone(),
                 keychain,
             )
+            .inspect_err(|reason| {
+                let _ = logger.write(
+                    "ERROR",
+                    &format!(
+                        "desktop の起動に失敗しました: stage=runtime-factory reason={reason:?}"
+                    ),
+                );
+            })
             .map_err(anyhow::Error::msg)?,
         );
         let startup = startup_context::StartupContext::load(&paths, factory.as_ref());
@@ -313,6 +321,12 @@ impl DesktopState {
         let connectome_status = factory
             .prepare_connectome_resolution(config.clone())
             .await
+            .inspect_err(|reason| {
+                let _ = logger.write(
+                    "ERROR",
+                    &format!("desktop の起動に失敗しました: stage=connectome reason={reason}"),
+                );
+            })
             .map_err(anyhow::Error::msg)?;
         let runtime = startup::startup_runtime(
             &config,

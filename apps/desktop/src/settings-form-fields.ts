@@ -65,6 +65,7 @@ const paths = {
   observationDays: "retention.observationDays", conversationDays: "retention.conversationDays",
   debugEnabled: "debug.enabled", feedbackEnabled: "debug.feedbackEnabled", checkForUpdates: "app.checkForUpdates", launchAtLogin: "app.launchAtLogin",
   judgeFollow: "judge.follow",
+  judgeTimeoutMs: "judge.timeoutMs",
   judgeBundledConnectome: "judge.bundledConnectome",
 } satisfies Record<keyof ConfigForm, string>;
 

@@ -6,6 +6,7 @@ use coosenpai_core::locale::{text, Locale, TextKey};
 use coosenpai_core::logging::FileLogger;
 use coosenpai_core::onboarding::{OnboardingState, OnboardingStore};
 use coosenpai_core::persistence::PersistenceError;
+use coosenpai_core::ports::RuntimeLogger;
 use coosenpai_core::runtime::{RuntimeActor, RuntimeErrorKind, RuntimeHandle, RuntimeLastError};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -75,7 +76,16 @@ pub(super) async fn startup_runtime(
     {
         let (agents, provider) = factory
             .build_tutorial_candidate(config, super::tutorial_state::tutorial_placeholders(config))
-            .await?;
+            .await
+            .inspect_err(|error| {
+                let _ = logger.write(
+                    "ERROR",
+                    &format!(
+                        "desktop の起動に失敗しました: stage=tutorial-agents reason={:?}",
+                        error.to_string()
+                    ),
+                );
+            })?;
         if !onboarding.finish_pending {
             tutorial.attach_provider(provider);
         }
