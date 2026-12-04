@@ -30,11 +30,16 @@ struct SpeechTranscript {
         let range = transcription.audioRange
         guard range.isValid, range.start.isNumeric, range.duration.isNumeric, range.end.isNumeric,
               CMTimeCompare(range.start, .zero) >= 0,
-              CMTimeCompare(range.duration, .zero) > 0 else {
+              CMTimeCompare(range.duration, .zero) >= 0 else {
             throw SpeechTranscriptError.invalidAudioRange
         }
         try validateFinalizationTime(transcription.resultsFinalizationTime)
-        if CMTimeCompare(range.end, committedEnd) > 0 {
+        if CMTimeCompare(range.duration, .zero) == 0 {
+            guard CMTimeCompare(range.start, committedEnd) >= 0 else {
+                throw SpeechTranscriptError.overlapsFinalizedAudio
+            }
+            // 長さ 0 の結果では本文をどの音声区間にも対応づけられないが、確定時刻は有効。
+        } else if CMTimeCompare(range.end, committedEnd) > 0 {
             guard CMTimeCompare(range.start, committedEnd) >= 0 else {
                 throw SpeechTranscriptError.overlapsFinalizedAudio
             }

@@ -1855,6 +1855,7 @@ final class HearingSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 outcome: "noSpeech"
             )
         case let .error(error):
+            let details = errorDetails(error)
             if speakerIdentificationEnabled {
                 discardSpeakerIdentification(generation: generation)
             }
@@ -1869,12 +1870,12 @@ final class HearingSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 source: source,
                 generation: generation,
                 outcome: "error",
-                details: errorDetails(error)
+                details: details
             )
             disableSource(
                 source,
                 kind: "recognition-\(source.rawValue)",
-                message: "音声認識に失敗しました: \(errorDetails(error))"
+                message: "音声認識に失敗しました: \(details)"
             )
             return
         case .cancelled:
@@ -2171,6 +2172,9 @@ final class HearingSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func errorDetails(_ error: Error) -> String {
+        if let failure = error as? SpeechAnalysisFailure {
+            return "kind=\(failure.kind) message=\(failure.message)"
+        }
         let nsError = error as NSError
         return "domain=\(nsError.domain) code=\(nsError.code) description=\(nsError.localizedDescription)"
     }

@@ -213,7 +213,7 @@ final class SpeechRecognitionSession: @unchecked Sendable {
     }
 
     private func mergeWordTimings(_ result: SpeechTranscription) {
-        guard !result.words.isEmpty else { return }
+        guard !result.words.isEmpty, CMTimeCompare(result.audioRange.duration, .zero) > 0 else { return }
         wordTimeline.removeAll {
             CMTimeCompare($0.start, result.audioRange.end) < 0
                 && CMTimeCompare(result.audioRange.start, $0.end) < 0
